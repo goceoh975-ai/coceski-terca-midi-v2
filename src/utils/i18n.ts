@@ -160,6 +160,7 @@ export interface TranslationDict {
     demoBtn: string;
     demoTimer: string;
     demoExpired: string;
+    demoAlreadyUsedToday: string;
   }
 
 export const TRANSLATIONS: Record<AppLang, TranslationDict> = {
@@ -303,6 +304,7 @@ export const TRANSLATIONS: Record<AppLang, TranslationDict> = {
     demoBtn: 'Probaj DEMO - 5 minuti besplatno',
     demoTimer: 'DEMO - ostanuvaat',
     demoExpired: 'DEMO završi - Kupi License za da prodolžiš - 29€ - Piši mi na Viber',
+    demoAlreadyUsedToday: 'DEMO-to za denes e iskoristeno - Kupi License za da prodolžiš - 29€',
   },
   sr: {
     help: 'Pomoć',
@@ -444,6 +446,7 @@ export const TRANSLATIONS: Record<AppLang, TranslationDict> = {
     demoBtn: 'Probaj DEMO - 5 minuta besplatno',
     demoTimer: 'DEMO - preostaje',
     demoExpired: 'DEMO završi - Kupi License za da prodolžiš - 29€ - Piši mi na Viber',
+    demoAlreadyUsedToday: 'DEMO za danas je iskorišćen - Kupi License za da produžiš - 29€',
   },
   en: {
     help: 'Help',
@@ -574,7 +577,7 @@ export const TRANSLATIONS: Record<AppLang, TranslationDict> = {
     downloadedZipBtn: 'Downloaded (.ZIP)',
     winDownloadBtn: 'Download .EXE Package',
     andModalTitle: 'Android App (.APK)',
-    andOpt1Title: '1. Install directly on Android (Offline)',
+    andOpt1Title: '1. Instaliraj direktno na Android (Offline)',
     andOpt1Desc: 'Open this URL in Chrome on Android and install as a standalone app with full USB OTG MIDI cable support (Korg Pa5X).',
     andInstallBtn: 'Install on Android',
     andInstallHint: 'In Android Chrome: ⋮ Menu → Install app',
@@ -585,5 +588,6 @@ export const TRANSLATIONS: Record<AppLang, TranslationDict> = {
     demoBtn: 'Try DEMO - 5 minutes free',
     demoTimer: 'DEMO - remaining',
     demoExpired: 'DEMO finished - Buy License to continue - 29€ - Message me on Viber',
+    demoAlreadyUsedToday: 'DEMO for today has been used - Buy License to continue - 29€',
   },
 };

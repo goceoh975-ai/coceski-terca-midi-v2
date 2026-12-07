@@ -1587,11 +1587,20 @@ export default function App() {
     return () => clearInterval(timer);
   }, [demoActive]);
 
+  const [demoNotice, setDemoNotice] = useState<string>('');
+
   const handleStartDemo = () => {
-    const now = Date.now();
+    const today = new Date().toISOString().slice(0, 10);
     try {
-      localStorage.setItem('coceski-terca-demo-start-v1', String(now));
+      const lastUsed = localStorage.getItem('terca-demo-last-used');
+      if (lastUsed === today) {
+        setDemoNotice(t.demoAlreadyUsedToday);
+        return;
+      }
+      localStorage.setItem('terca-demo-last-used', today);
+      localStorage.setItem('coceski-terca-demo-start-v1', String(Date.now()));
     } catch {}
+    setDemoNotice('');
     setDemoActive(true);
     setDemoRemaining(300);
     setDemoExpired(false);
@@ -1746,6 +1755,12 @@ export default function App() {
               {t.demoBtn}
             </button>
           </div>
+
+          {demoNotice && (
+            <p className="mt-3 rounded-xl border border-destructive bg-destructive/20 px-3.5 py-2.5 text-[14px] font-black text-destructive-soft">
+              {demoNotice}
+            </p>
+          )}
 
           {showLicenseInput && (
             <form onSubmit={handleActivateLicense} className="mt-4 space-y-3 pt-3 border-t border-light/10">
