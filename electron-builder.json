@@ -1,0 +1,46 @@
+{
+  "appId": "com.coceski.tercamidi",
+  "productName": "Coceski TERCA MIDI",
+  "publish": null,
+  "directories": {
+    "output": "release/windows"
+  },
+  "files": [
+    "dist/**/*",
+    "electron/**/*",
+    "public/icon.png",
+    "public/icon-512.png",
+    "public/pwa-512x512.png",
+    "!dist/sw.js",
+    "!dist/workbox-*.js"
+  ],
+  "extraMetadata": {
+    "name": "coceski-terca-midi",
+    "productName": "Coceski TERCA MIDI",
+    "version": "1.0.0",
+    "description": "Offline MIDI harmonizer for Korg Pa5X, USB MIDI keyboards and Kontakt 8",
+    "author": "Goce Coceski",
+    "main": "electron/main.cjs"
+  },
+  "win": {
+    "icon": "public/icon-512.png",
+    "target": [
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      },
+      {
+        "target": "portable",
+        "arch": ["x64"]
+      }
+    ],
+    "requestedExecutionLevel": "asInvoker"
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "Coceski TERCA MIDI"
+  }
+}

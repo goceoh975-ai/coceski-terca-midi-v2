@@ -1,0 +1,6 @@
+{
+  "name": "Coceski TERCA MIDI",
+  "description": "Offline MIDI хармонизер со терци, сопствени скали, интервали и пресети за Korg Pa5X, USB MIDI клавијатури и loopMIDI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

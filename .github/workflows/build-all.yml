@@ -1,0 +1,139 @@
+name: Build Windows .EXE & Android .APK
+
+on:
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows Desktop (.EXE)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build web app
+        env:
+          VITE_NATIVE_BUILD: 'true'
+        run: npm run build
+
+      - name: Package Windows .EXE
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if (-not (Test-Path "node_modules/electron-builder")) {
+            npm install --no-save --legacy-peer-deps electron@^33.2.0 electron-builder@^25.1.8
+          }
+          if (Test-Path "electron-builder.json") {
+            npx electron-builder --config electron-builder.json --win portable nsis --publish=never
+          } else {
+            npx electron-builder --win portable nsis --publish=never
+          }
+
+      - name: Upload Windows .EXE
+        uses: actions/upload-artifact@v5
+        with:
+          name: Coceski-TERCA-MIDI-Windows-EXE
+          path: |
+            release/windows/*.exe
+            dist-win/*.exe
+            dist/*.exe
+          if-no-files-found: error
+
+  build-android:
+    name: Android App (.APK)
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build web app (dist/)
+        env:
+          VITE_NATIVE_BUILD: 'true'
+        run: |
+          npm run build
+          test -f dist/index.html
+
+      - name: Set Android SDK path in android/local.properties
+        shell: bash
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > android/local.properties
+          if [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Sync Android project (Capacitor webDir=dist)
+        shell: bash
+        run: |
+          set -e
+          node -e "const fs=require('fs');for(const f of ['capacitor.config.ts','capacitor.config.js','capacitor.config.json']){if(!fs.existsSync(f))continue;let s=fs.readFileSync(f,'utf8');if(f.endsWith('.json')){const j=JSON.parse(s);j.webDir='dist';fs.writeFileSync(f,JSON.stringify(j,null,2));}else{s=s.replace(/webDir\s*:\s*['\"][^'\"]*['\"]/g,\"webDir: 'dist'\");fs.writeFileSync(f,s,'utf8');}}"
+          if [ -d "node_modules/@capacitor/cli" ] && [ -d "node_modules/@capacitor/android" ]; then
+            npx --no-install cap sync android
+          elif [ -f "scripts/prepare-native.mjs" ]; then
+            node scripts/prepare-native.mjs --skip-build
+          else
+            rm -rf android/app/src/main/assets/public
+            mkdir -p android/app/src/main/assets/public
+            cp -r dist/* android/app/src/main/assets/public/
+          fi
+          mkdir -p android/app/src/main/res/mipmap-xxxhdpi android/app/src/main/res/mipmap-xhdpi
+          if [ -f "public/pwa-512x512.png" ]; then cp public/pwa-512x512.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png; fi
+          if [ -f "public/pwa-192x192.png" ]; then cp public/pwa-192x192.png android/app/src/main/res/mipmap-xhdpi/ic_launcher.png; fi
+
+      - name: Verify Kotlin dependencies & Build Android .APK
+        shell: bash
+        run: |
+          set -o pipefail
+          cd android
+          GRADLE_CMD="gradle"
+          if [ -f "./gradlew" ] && [ -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
+            chmod +x ./gradlew
+            GRADLE_CMD="./gradlew"
+          fi
+          "$GRADLE_CMD" :app:dependencies --configuration debugRuntimeClasspath --no-daemon --console=plain | grep -iE "kotlin|stdlib" || true
+          if ! "$GRADLE_CMD" assembleDebug --no-daemon --console=plain 2>&1 | tee /tmp/android-gradle.log; then
+            echo "=== GRADLE FAILURE SUMMARY ==="
+            grep -nE "FAILURE:|Execution failed for task|Duplicate class|error:|Caused by:" /tmp/android-gradle.log | head -n 40 || true
+            exit 1
+          fi
+
+      - name: Upload Android .APK
+        uses: actions/upload-artifact@v5
+        with:
+          name: Coceski-TERCA-MIDI-Android-APK
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

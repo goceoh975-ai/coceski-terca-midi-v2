@@ -1,0 +1,98 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-primary: var(--primary);
+  --color-primary-bright: var(--primary-bright);
+  --color-secondary: var(--secondary);
+  --color-accent: var(--accent);
+  --color-destructive: var(--destructive);
+  --color-destructive-bright: var(--destructive-bright);
+  --color-destructive-soft: var(--destructive-soft);
+  --color-harmony: var(--harmony);
+  --color-harmony-dark: var(--harmony-dark);
+  --color-harmony-soft: var(--harmony-soft);
+  --color-warning: var(--warning);
+  --color-light: var(--light);
+  --color-on-light: var(--on-light);
+  --color-overlay: var(--overlay);
+  --color-key-light: var(--key-light);
+  --color-key-dark: var(--key-dark);
+  --color-key-deep: var(--key-deep);
+  --color-key-black: var(--key-black);
+  --color-key-label: var(--key-label);
+  --color-key-border: var(--key-border);
+  --color-scale-light: var(--scale-light);
+  --color-scale-dark: var(--scale-dark);
+  --shadow-glow: 0 0 24px rgba(34, 197, 94, 0.35);
+}
+
+:root {
+  color-scheme: dark;
+  --radius: 0.625rem;
+  --background: oklch(17.7% 0 0);
+  --bg: var(--background);
+  --foreground: oklch(100% 0 0);
+  --card: oklch(21.6% 0 0);
+  --card-foreground: oklch(100% 0 0);
+  --popover: oklch(21.6% 0 0);
+  --popover-foreground: oklch(100% 0 0);
+  --primary: oklch(54.6% 0.245 262.881);
+  --primary-bright: oklch(62.3% 0.214 259.815);
+  --primary-foreground: oklch(100% 0 0);
+  --secondary: oklch(26.9% 0 0);
+  --secondary-foreground: oklch(100% 0 0);
+  --muted: oklch(26.9% 0 0);
+  --muted-foreground: oklch(65.2% 0 0);
+  --accent: oklch(30.3% 0 0);
+  --accent-foreground: oklch(100% 0 0);
+  --destructive: oklch(57.7% 0.245 27.325);
+  --destructive-bright: oklch(63.7% 0.237 25.331);
+  --destructive-soft: oklch(80.8% 0.103 17.005);
+  --destructive-foreground: oklch(100% 0 0);
+  --harmony: oklch(72.3% 0.219 149.579);
+  --harmony-dark: oklch(62.7% 0.194 149.214);
+  --harmony-soft: oklch(84.5% 0.143 164.978);
+  --warning: oklch(82.8% 0.189 84.429);
+  --light: oklch(100% 0 0);
+  --on-light: oklch(0% 0 0);
+  --overlay: oklch(0% 0 0);
+  --key-light: oklch(87.1% 0 0);
+  --key-dark: oklch(25.6% 0 0);
+  --key-deep: oklch(9.9% 0 0);
+  --key-black: oklch(14.5% 0 0);
+  --key-label: oklch(90.7% 0 0);
+  --key-border: oklch(0% 0 0);
+  --scale-light: oklch(39% 0.05 263);
+  --scale-dark: oklch(29% 0.06 255);
+  --border: oklch(100% 0 0 / 0.12);
+  --input: oklch(100% 0 0 / 0.15);
+  --ring: oklch(62.3% 0.214 259.815);
+  --scrollbar: oklch(32.7% 0 0);
+  --safe-area-inset-top: 0px;
+}
+
+body {
+  font-family: "Rajdhani", system-ui, sans-serif;
+  background: var(--bg);
+  color: var(--foreground);
+}
+
+.mono {
+  font-family: "IBM Plex Mono", monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar);
+  border-radius: 999px;
+}
