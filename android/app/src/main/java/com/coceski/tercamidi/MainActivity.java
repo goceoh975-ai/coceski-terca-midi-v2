@@ -30,49 +30,72 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.IOException;
-import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class MainActivity extends AppCompatActivity {
 
     private static final String FALLBACK_URL = "https://pa5x-harmony-studio.lovable.app";
+    private static final int MAX_INCOMING_QUEUE = 512;
+    private static final int DRAIN_BATCH_SIZE = 64;
 
     private WebView webView;
     private MidiManager midiManager;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final Map<Integer, MidiDevice> openedDevices = new HashMap<>();
+    private final Map<Integer, MidiDevice> openedDevices = new ConcurrentHashMap<>();
+    private final Object deviceLock = new Object();
+    private final Object midiOutLock = new Object();
     private MidiOutputPort activeOutputPort = null;
     private MidiInputPort activeInputPort = null;
-    private int selectedInputId = -1;
-    private int selectedOutputId = -1;
-    private final Object midiOutLock = new Object();
+    private volatile int selectedInputId = -1;
+    private volatile int selectedOutputId = -1;
+    private volatile boolean activityDestroyed = false;
     private final ConcurrentLinkedQueue<int[]> incomingMidiQueue = new ConcurrentLinkedQueue<>();
+    private final AtomicInteger incomingQueueSize = new AtomicInteger(0);
+    private final AtomicInteger pendingPitchBend = new AtomicInteger(-1);
     private final AtomicBoolean midiDrainScheduled = new AtomicBoolean(false);
+    private final byte[] txBuf3 = new byte[3];
+    private final byte[] txBuf2 = new byte[2];
 
     private void drainIncomingMidiQueue() {
         midiDrainScheduled.set(false);
-        if (webView == null) {
+        if (activityDestroyed || webView == null || isFinishing() || isDestroyed()) {
             incomingMidiQueue.clear();
+            incomingQueueSize.set(0);
             return;
         }
         StringBuilder sb = new StringBuilder("[");
         int count = 0;
         int[] item;
-        while (count < 128 && (item = incomingMidiQueue.poll()) != null) {
+        while (count < DRAIN_BATCH_SIZE && (item = incomingMidiQueue.poll()) != null) {
+            incomingQueueSize.updateAndGet(v -> v > 0 ? v - 1 : 0);
             if (count > 0) sb.append(',');
             sb.append('[').append(item[0]).append(',').append(item[1]).append(',').append(item[2]).append(']');
+            count++;
+        }
+        int pb = pendingPitchBend.getAndSet(-1);
+        if (pb >= 0) {
+            int pbStatus = (pb >> 16) & 0xFF;
+            int pbD1 = (pb >> 8) & 0x7F;
+            int pbD2 = pb & 0x7F;
+            if (count > 0) sb.append(',');
+            sb.append('[').append(pbStatus).append(',').append(pbD1).append(',').append(pbD2).append(']');
             count++;
         }
         sb.append(']');
 
         if (count > 0) {
             final String payload = sb.toString();
-            webView.evaluateJavascript(
-                "window.__onAndroidMidiBatch && window.__onAndroidMidiBatch(" + payload + ");",
-                null
-            );
+            try {
+                webView.evaluateJavascript(
+                    "window.__onAndroidMidiBatch && window.__onAndroidMidiBatch(" + payload + ");",
+                    null
+                );
+            } catch (Throwable ignored) {
+            }
         }
 
         if (!incomingMidiQueue.isEmpty() && midiDrainScheduled.compareAndSet(false, true)) {
@@ -80,18 +103,30 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private final MidiReceiver midiReceiver = new MidiReceiver() {
+    private final class ResettableMidiReceiver extends MidiReceiver {
         private int runningStatus = 0;
         private boolean inSysEx = false;
         private int pendingDataCount = 0;
         private int pendingD1 = 0;
 
+        void reset() {
+            runningStatus = 0;
+            inSysEx = false;
+            pendingDataCount = 0;
+            pendingD1 = 0;
+        }
+
         @Override
         public void onSend(byte[] msg, int offset, int count, long timestamp) {
+            if (activityDestroyed || msg == null || count <= 0 || offset < 0) return;
+            int end = offset + count;
+            if (end > msg.length) {
+                end = msg.length;
+            }
             boolean enqueued = false;
 
-            for (int i = 0; i < count; i++) {
-                int b = msg[offset + i] & 0xFF;
+            for (int idx = offset; idx < end; idx++) {
+                int b = msg[idx] & 0xFF;
 
                 // System Real-Time (MIDI Clock 0xF8, Active Sensing 0xFE, etc.):
                 // Ignore cleanly at any point without disturbing runningStatus or pendingDataCount
@@ -143,14 +178,23 @@ public class MainActivity extends AppCompatActivity {
                     pendingD1 = b;
                     pendingDataCount = 1;
                 } else {
-                    int d1 = pendingD1;
-                    int d2 = b;
+                    int d1 = pendingD1 & 0x7F;
+                    int d2 = b & 0x7F;
                     pendingDataCount = 0;
 
-                    // Keep ONLY Note ON (0x90), Note OFF (0x80), and CC 64 Sustain (0xB0, d1=64)
-                    if (cmd == 0x90 || cmd == 0x80 || (cmd == 0xB0 && d1 == 64)) {
-                        incomingMidiQueue.offer(new int[]{runningStatus, d1, d2});
+                    // Keep Note ON (0x90), Note OFF (0x80), Pitch Bend (0xE0, coalesced),
+                    // CC 64 Sustain, CC 1 Modulation, CC 5 Portamento Time, CC 65 Portamento ON/OFF
+                    if (cmd == 0xE0) {
+                        pendingPitchBend.set(((runningStatus & 0xFF) << 16) | (d1 << 8) | d2);
                         enqueued = true;
+                    } else if (cmd == 0x90 || cmd == 0x80 || (cmd == 0xB0 && (d1 == 64 || d1 == 1 || d1 == 5 || d1 == 65))) {
+                        boolean isUrgent = cmd == 0x80 || (cmd == 0x90 && d2 == 0) || (cmd == 0xB0 && d1 == 64 && d2 == 0);
+                        int currentSize = incomingQueueSize.get();
+                        if (currentSize < MAX_INCOMING_QUEUE || isUrgent) {
+                            incomingMidiQueue.offer(new int[]{runningStatus, d1, d2});
+                            incomingQueueSize.incrementAndGet();
+                            enqueued = true;
+                        }
                     }
                 }
             }
@@ -159,26 +203,42 @@ public class MainActivity extends AppCompatActivity {
                 mainHandler.post(MainActivity.this::drainIncomingMidiQueue);
             }
         }
-    };
+    }
+
+    private final ResettableMidiReceiver midiReceiver = new ResettableMidiReceiver();
 
     private final MidiManager.DeviceCallback deviceCallback = new MidiManager.DeviceCallback() {
         @Override
         public void onDeviceAdded(MidiDeviceInfo device) {
-            notifyDevicesChanged();
+            if (!activityDestroyed) {
+                notifyDevicesChanged();
+            }
         }
 
         @Override
         public void onDeviceRemoved(MidiDeviceInfo device) {
-            openedDevices.remove(device.getId());
-            if (device.getId() == selectedInputId) {
-                closeOutputPort();
-                selectedInputId = -1;
+            if (device == null) return;
+            int id = device.getId();
+            synchronized (deviceLock) {
+                if (id == selectedInputId) {
+                    closeOutputPort();
+                    selectedInputId = -1;
+                }
+                if (id == selectedOutputId) {
+                    closeInputPort();
+                    selectedOutputId = -1;
+                }
+                MidiDevice opened = openedDevices.remove(id);
+                if (opened != null) {
+                    try {
+                        opened.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
             }
-            if (device.getId() == selectedOutputId) {
-                closeInputPort();
-                selectedOutputId = -1;
+            if (!activityDestroyed) {
+                notifyDevicesChanged();
             }
-            notifyDevicesChanged();
         }
     };
 
@@ -186,6 +246,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        activityDestroyed = false;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         webView = new WebView(this);
@@ -248,20 +309,30 @@ public class MainActivity extends AppCompatActivity {
 
     private void notifyDevicesChanged() {
         mainHandler.post(() -> {
-            if (webView != null) {
-                webView.evaluateJavascript("window.__onAndroidMidiDevices && window.__onAndroidMidiDevices();", null);
+            if (!activityDestroyed && webView != null && !isFinishing() && !isDestroyed()) {
+                try {
+                    webView.evaluateJavascript("window.__onAndroidMidiDevices && window.__onAndroidMidiDevices();", null);
+                } catch (Throwable ignored) {
+                }
             }
         });
     }
 
     private void closeOutputPort() {
-        if (activeOutputPort != null) {
-            try {
-                activeOutputPort.disconnect(midiReceiver);
-                activeOutputPort.close();
-            } catch (IOException ignored) {
+        synchronized (deviceLock) {
+            if (activeOutputPort != null) {
+                try {
+                    activeOutputPort.disconnect(midiReceiver);
+                } catch (Throwable ignored) {
+                }
+                try {
+                    activeOutputPort.close();
+                } catch (Throwable ignored) {
+                }
+                activeOutputPort = null;
             }
-            activeOutputPort = null;
+            pendingPitchBend.set(-1);
+            midiReceiver.reset();
         }
     }
 
@@ -270,9 +341,63 @@ public class MainActivity extends AppCompatActivity {
             if (activeInputPort != null) {
                 try {
                     activeInputPort.close();
-                } catch (IOException ignored) {
+                } catch (Throwable ignored) {
                 }
                 activeInputPort = null;
+            }
+        }
+    }
+
+    private void closeDeviceIfUnused(int id) {
+        if (id < 0) return;
+        synchronized (deviceLock) {
+            if (selectedInputId == id || selectedOutputId == id) return;
+            MidiDevice dev = openedDevices.remove(id);
+            if (dev != null) {
+                try {
+                    dev.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private void attachOutputPort(int id, MidiDevice device) {
+        synchronized (deviceLock) {
+            if (activityDestroyed || selectedInputId != id) {
+                closeDeviceIfUnused(id);
+                return;
+            }
+            closeOutputPort();
+            try {
+                MidiOutputPort port = device.openOutputPort(0);
+                if (port != null) {
+                    midiReceiver.reset();
+                    port.connect(midiReceiver);
+                    activeOutputPort = port;
+                }
+            } catch (Throwable ignored) {
+                activeOutputPort = null;
+            }
+        }
+    }
+
+    private void attachInputPort(int id, MidiDevice device) {
+        synchronized (deviceLock) {
+            if (activityDestroyed || selectedOutputId != id) {
+                closeDeviceIfUnused(id);
+                return;
+            }
+            closeInputPort();
+            try {
+                MidiInputPort port = device.openInputPort(0);
+                synchronized (midiOutLock) {
+                    activeInputPort = port;
+                }
+            } catch (Throwable ignored) {
+                synchronized (midiOutLock) {
+                    activeInputPort = null;
+                }
             }
         }
     }
@@ -280,8 +405,11 @@ public class MainActivity extends AppCompatActivity {
     @SuppressWarnings("deprecation")
     private MidiDeviceInfo findDeviceById(int id) {
         if (midiManager == null) return null;
-        for (MidiDeviceInfo info : midiManager.getDevices()) {
-            if (info.getId() == id) return info;
+        try {
+            for (MidiDeviceInfo info : midiManager.getDevices()) {
+                if (info.getId() == id) return info;
+            }
+        } catch (Throwable ignored) {
         }
         return null;
     }
@@ -329,48 +457,110 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public void selectInput(String idStr) {
-            if (midiManager == null) return;
+            if (midiManager == null || activityDestroyed || idStr == null || idStr.isEmpty()) return;
             try {
                 int id = Integer.parseInt(idStr);
-                selectedInputId = id;
-                closeOutputPort();
+                int prevId;
+                MidiDevice existing;
+                synchronized (deviceLock) {
+                    if (selectedInputId == id && activeOutputPort != null) {
+                        return;
+                    }
+                    prevId = selectedInputId;
+                    selectedInputId = id;
+                    closeOutputPort();
+                    existing = openedDevices.get(id);
+                }
+                if (prevId != id) {
+                    closeDeviceIfUnused(prevId);
+                }
+                if (existing != null) {
+                    attachOutputPort(id, existing);
+                    return;
+                }
                 MidiDeviceInfo info = findDeviceById(id);
                 if (info == null) return;
                 midiManager.openDevice(info, device -> {
-                    if (device != null) {
-                        openedDevices.put(id, device);
-                        if (selectedInputId == id) {
-                            activeOutputPort = device.openOutputPort(0);
-                            if (activeOutputPort != null) {
-                                activeOutputPort.connect(midiReceiver);
+                    if (device == null) return;
+                    boolean shouldKeep;
+                    synchronized (deviceLock) {
+                        shouldKeep = !activityDestroyed && (selectedInputId == id || selectedOutputId == id);
+                        if (!shouldKeep) {
+                            try {
+                                device.close();
+                            } catch (Throwable ignored) {
                             }
+                            return;
+                        }
+                        MidiDevice prior = openedDevices.put(id, device);
+                        if (prior != null && prior != device) {
+                            // Keep existing handle to avoid tearing down an active port on the other direction
+                            openedDevices.put(id, prior);
+                            try {
+                                device.close();
+                            } catch (Throwable ignored) {
+                            }
+                            attachOutputPort(id, prior);
+                            return;
                         }
                     }
+                    attachOutputPort(id, device);
                 }, mainHandler);
-            } catch (Exception ignored) {
+            } catch (Throwable ignored) {
             }
         }
 
         @JavascriptInterface
         public void selectOutput(String idStr) {
-            if (midiManager == null) return;
+            if (midiManager == null || activityDestroyed || idStr == null || idStr.isEmpty()) return;
             try {
                 int id = Integer.parseInt(idStr);
-                selectedOutputId = id;
-                closeInputPort();
+                int prevId;
+                MidiDevice existing;
+                synchronized (deviceLock) {
+                    if (selectedOutputId == id && activeInputPort != null) {
+                        return;
+                    }
+                    prevId = selectedOutputId;
+                    selectedOutputId = id;
+                    closeInputPort();
+                    existing = openedDevices.get(id);
+                }
+                if (prevId != id) {
+                    closeDeviceIfUnused(prevId);
+                }
+                if (existing != null) {
+                    attachInputPort(id, existing);
+                    return;
+                }
                 MidiDeviceInfo info = findDeviceById(id);
                 if (info == null) return;
                 midiManager.openDevice(info, device -> {
-                    if (device != null) {
-                        openedDevices.put(id, device);
-                        if (selectedOutputId == id) {
-                            synchronized (midiOutLock) {
-                                activeInputPort = device.openInputPort(0);
+                    if (device == null) return;
+                    boolean shouldKeep;
+                    synchronized (deviceLock) {
+                        shouldKeep = !activityDestroyed && (selectedOutputId == id || selectedInputId == id);
+                        if (!shouldKeep) {
+                            try {
+                                device.close();
+                            } catch (Throwable ignored) {
                             }
+                            return;
+                        }
+                        MidiDevice prior = openedDevices.put(id, device);
+                        if (prior != null && prior != device) {
+                            openedDevices.put(id, prior);
+                            try {
+                                device.close();
+                            } catch (Throwable ignored) {
+                            }
+                            attachInputPort(id, prior);
+                            return;
                         }
                     }
+                    attachInputPort(id, device);
                 }, mainHandler);
-            } catch (Exception ignored) {
+            } catch (Throwable ignored) {
             }
         }
 
@@ -379,15 +569,43 @@ public class MainActivity extends AppCompatActivity {
             synchronized (midiOutLock) {
                 if (activeInputPort == null) return;
                 try {
-                    int cmd = status & 0xF0;
-                    byte[] buffer;
+                    int s = status & 0xFF;
+                    int cmd = s & 0xF0;
                     if (cmd == 0xC0 || cmd == 0xD0) {
-                        buffer = new byte[]{(byte) status, (byte) d1};
+                        txBuf2[0] = (byte) s;
+                        txBuf2[1] = (byte) (d1 & 0x7F);
+                        activeInputPort.send(txBuf2, 0, 2);
                     } else {
-                        buffer = new byte[]{(byte) status, (byte) d1, (byte) d2};
+                        txBuf3[0] = (byte) s;
+                        txBuf3[1] = (byte) (d1 & 0x7F);
+                        txBuf3[2] = (byte) (d2 & 0x7F);
+                        activeInputPort.send(txBuf3, 0, 3);
                     }
-                    activeInputPort.send(buffer, 0, buffer.length);
-                } catch (IOException ignored) {
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        @JavascriptInterface
+        public void sendPanic() {
+            synchronized (midiOutLock) {
+                if (activeInputPort == null) return;
+                try {
+                    for (int ch = 0; ch < 16; ch++) {
+                        int ccStatus = 0xB0 | ch;
+                        txBuf3[0] = (byte) ccStatus;
+                        txBuf3[2] = 0;
+
+                        txBuf3[1] = 120; // All Sound Off
+                        activeInputPort.send(txBuf3, 0, 3);
+
+                        txBuf3[1] = 123; // All Notes Off
+                        activeInputPort.send(txBuf3, 0, 3);
+
+                        txBuf3[1] = 64; // Sustain Off
+                        activeInputPort.send(txBuf3, 0, 3);
+                    }
+                } catch (Throwable ignored) {
                 }
             }
         }
@@ -395,17 +613,38 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
-        closeOutputPort();
-        closeInputPort();
-        for (MidiDevice d : openedDevices.values()) {
+        activityDestroyed = true;
+        mainHandler.removeCallbacksAndMessages(null);
+        incomingMidiQueue.clear();
+        incomingQueueSize.set(0);
+        pendingPitchBend.set(-1);
+        synchronized (deviceLock) {
+            selectedInputId = -1;
+            selectedOutputId = -1;
+            closeOutputPort();
+            closeInputPort();
+            for (MidiDevice d : openedDevices.values()) {
+                try {
+                    d.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            openedDevices.clear();
+        }
+        if (midiManager != null) {
             try {
-                d.close();
-            } catch (IOException ignored) {
+                midiManager.unregisterDeviceCallback(deviceCallback);
+            } catch (Throwable ignored) {
             }
         }
-        openedDevices.clear();
-        if (midiManager != null) {
-            midiManager.unregisterDeviceCallback(deviceCallback);
+        if (webView != null) {
+            try {
+                webView.removeJavascriptInterface("AndroidMidi");
+                webView.stopLoading();
+                webView.destroy();
+            } catch (Throwable ignored) {
+            }
+            webView = null;
         }
         super.onDestroy();
     }

@@ -161,6 +161,7 @@ export interface TranslationDict {
     demoTimer: string;
     demoExpired: string;
     demoAlreadyUsedToday: string;
+    monoPortamentoTip: string;
   }
 
 export const TRANSLATIONS: Record<AppLang, TranslationDict> = {
@@ -305,6 +306,7 @@ export const TRANSLATIONS: Record<AppLang, TranslationDict> = {
     demoTimer: 'DEMO - ostanuvaat',
     demoExpired: 'DEMO završi - Kupi License za da prodolžiš - 29€ - Piši mi na Viber',
     demoAlreadyUsedToday: 'DEMO-to za denes e iskoristeno - Kupi License za da prodolžiš - 29€',
+    monoPortamentoTip: 'Za mono instrument so portamento: iskluči ja opcijata pogore i stavi terca na poseben kanal (npr. CH 2). Legato, pitch bend i portamento se sinhroniziraat avtomatski.',
   },
   sr: {
     help: 'Pomoć',
@@ -447,6 +449,7 @@ export const TRANSLATIONS: Record<AppLang, TranslationDict> = {
     demoTimer: 'DEMO - preostaje',
     demoExpired: 'DEMO završi - Kupi License za da prodolžiš - 29€ - Piši mi na Viber',
     demoAlreadyUsedToday: 'DEMO za danas je iskorišćen - Kupi License za da produžiš - 29€',
+    monoPortamentoTip: 'Za mono instrument sa portamentom: isključi opciju iznad i stavi tercu na poseban kanal (npr. CH 2). Legato, pitch bend i portamento se sinhronizuju automatski.',
   },
   en: {
     help: 'Help',
@@ -589,5 +592,6 @@ export const TRANSLATIONS: Record<AppLang, TranslationDict> = {
     demoTimer: 'DEMO - remaining',
     demoExpired: 'DEMO finished - Buy License to continue - 29€ - Message me on Viber',
     demoAlreadyUsedToday: 'DEMO for today has been used - Buy License to continue - 29€',
+    monoPortamentoTip: 'For mono instruments with portamento: turn this off and send harmony to a separate channel (e.g. CH 2). Legato, pitch bend, and portamento sync automatically.',
   },
 };

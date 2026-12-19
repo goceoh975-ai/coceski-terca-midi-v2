@@ -73,9 +73,13 @@ interface MonitorItem {
 interface SynthVoice {
   osc1: OscillatorNode;
   osc2: OscillatorNode;
+  filter: BiquadFilterNode;
   gain: GainNode;
   baseVol: number;
   isHarm: boolean;
+  key: string;
+  startedAt: number;
+  stopped: boolean;
 }
 
 interface SynthContextState {
@@ -88,8 +92,10 @@ interface ActiveNoteEntry {
   harmonies: number[];
   harmChannel: number;
   origChannel: number;
+  sentOrig: boolean;
   sentThru: boolean;
   source: 'midi' | 'screen';
+  startedAt: number;
 }
 
 type MaxNotesOption = '1' | '2' | '4' | '6' | '8' | 'unlimited';
@@ -106,7 +112,45 @@ interface AndroidMidiBridgeApi {
   selectInput?: (id: string) => void;
   selectOutput?: (id: string) => void;
   sendMidi?: (status: number, d1: number, d2: number) => void;
+  sendPanic?: () => void;
 }
+
+const MAX_SYNTH_VOICES = 12;
+const MAX_MIDI_QUEUE_SIZE = 512;
+const STUCK_HARMONY_TIMEOUT_MS = 4000;
+const STUCK_NOTE_TIMEOUT_MS = 6000;
+
+const formatLogTime = (): string => {
+  const d = new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+};
+
+const stopAndDisconnectVoice = (v: SynthVoice) => {
+  if (v.stopped) return;
+  v.stopped = true;
+  try {
+    v.osc1.onended = null;
+    v.osc1.stop();
+  } catch {
+    // ignore
+  }
+  try {
+    v.osc2.stop();
+  } catch {
+    // ignore
+  }
+  try {
+    v.osc1.disconnect();
+    v.osc2.disconnect();
+    v.filter.disconnect();
+    v.gain.disconnect();
+  } catch {
+    // ignore
+  }
+};
 
 declare global {
   interface Window {
@@ -368,9 +412,11 @@ export default function App() {
   const activeNoteMapRef = useRef<Map<number, ActiveNoteEntry>>(new Map());
   const harmonyRefCountRef = useRef<Map<string, number>>(new Map());
   const harmonyOnAtRef = useRef<Map<string, number>>(new Map());
+  const screenPointerNotesRef = useRef<Map<number, number>>(new Map());
   const midiRxQueueRef = useRef<[number, number, number][]>([]);
   const midiRxDrainingRef = useRef<boolean>(false);
   const logCounterRef = useRef<number>(0);
+  const monitorLogsRef = useRef<MonitorItem[]>([]);
   const synthRef = useRef<SynthContextState | null>(null);
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const holdTriggeredRef = useRef<boolean>(false);
@@ -378,11 +424,76 @@ export default function App() {
   const syncPortsRef = useRef<() => void>(() => {});
   const selectedInputRef = useRef<string>('');
   const selectedOutputRef = useRef<string>('');
+  const androidSelectedInputRef = useRef<string>('');
+  const androidSelectedOutputRef = useRef<string>('');
   const filterMidiChannelRef = useRef<boolean>(true);
   const midiThruRef = useRef<boolean>(true);
+  const lastHarmCc11Ref = useRef<{ ch: number; val: number } | null>(null);
   const maxNotesRef = useRef<MaxNotesOption>(maxNotes);
   const notePriorityRef = useRef<NotePriorityOption>(notePriority);
+  const editOpenRef = useRef<boolean>(editOpen);
+  const lastPlayedRef = useRef<number | null>(null);
+  const lastHarmRef = useRef<number | null>(null);
+  const latencyMsRef = useRef<number | null>(null);
+  const uiFlushRafRef = useRef<number | null>(null);
+  const uiDirtyRef = useRef<{
+    held: boolean;
+    harm: boolean;
+    last: boolean;
+    logs: boolean;
+  }>({ held: false, harm: false, last: false, logs: false });
   const tRef = useRef(t);
+
+  useEffect(() => {
+    editOpenRef.current = editOpen;
+    if (editOpen) {
+      setMonitorLogs([...monitorLogsRef.current]);
+    }
+  }, [editOpen]);
+
+  const scheduleUiFlush = useCallback(() => {
+    if (uiFlushRafRef.current !== null) return;
+    uiFlushRafRef.current = requestAnimationFrame(() => {
+      uiFlushRafRef.current = null;
+      const dirty = uiDirtyRef.current;
+      if (dirty.held) {
+        dirty.held = false;
+        setHeldNotes(Array.from(activeNoteMapRef.current.keys()));
+      }
+      if (dirty.harm) {
+        dirty.harm = false;
+        const notes = new Set<number>();
+        harmonyRefCountRef.current.forEach((count, key) => {
+          if (count > 0) {
+            const noteNum = Number(key.split(':')[1]);
+            if (Number.isFinite(noteNum)) notes.add(noteNum);
+          }
+        });
+        setActiveHarmonies(Array.from(notes));
+      }
+      if (dirty.last) {
+        dirty.last = false;
+        setLastPlayed(lastPlayedRef.current);
+        setLastHarm(lastHarmRef.current);
+        setLatencyMs(latencyMsRef.current);
+      }
+      if (dirty.logs) {
+        dirty.logs = false;
+        if (editOpenRef.current) {
+          setMonitorLogs([...monitorLogsRef.current]);
+        }
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (uiFlushRafRef.current !== null) {
+        cancelAnimationFrame(uiFlushRafRef.current);
+        uiFlushRafRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     tRef.current = t;
@@ -417,27 +528,34 @@ export default function App() {
 
   useEffect(() => {
     selectedInputRef.current = selectedInputId;
-    if (selectedInputId && window.AndroidMidi?.selectInput) {
-      window.AndroidMidi.selectInput(selectedInputId);
+    if (window.AndroidMidi?.selectInput && selectedInputId !== androidSelectedInputRef.current) {
+      androidSelectedInputRef.current = selectedInputId;
+      if (selectedInputId) {
+        window.AndroidMidi.selectInput(selectedInputId);
+      }
+    } else if (!window.AndroidMidi) {
+      syncPortsRef.current();
     }
-    syncPortsRef.current();
   }, [selectedInputId]);
 
   useEffect(() => {
     selectedOutputRef.current = selectedOutputId;
-    if (selectedOutputId && window.AndroidMidi?.selectOutput) {
-      window.AndroidMidi.selectOutput(selectedOutputId);
+    if (window.AndroidMidi?.selectOutput && selectedOutputId !== androidSelectedOutputRef.current) {
+      androidSelectedOutputRef.current = selectedOutputId;
+      if (selectedOutputId) {
+        window.AndroidMidi.selectOutput(selectedOutputId);
+      }
     }
     if (selectedOutputId && synthRef.current) {
-      synthRef.current.voices.forEach((v) => {
-        try {
-          v.osc1.stop();
-          v.osc2.stop();
-        } catch {
-          // ignore
-        }
-      });
+      synthRef.current.voices.forEach((v) => stopAndDisconnectVoice(v));
       synthRef.current.voices.clear();
+      try {
+        if (synthRef.current.ctx.state === 'running') {
+          void synthRef.current.ctx.suspend();
+        }
+      } catch {
+        // ignore
+      }
     }
   }, [selectedOutputId]);
 
@@ -468,105 +586,188 @@ export default function App() {
     }
   }, [selectedInputId, selectedOutputId, midiInputs, midiOutputs]);
 
-  const appendLog = useCallback((text: string, kind: 'in' | 'out' | 'sys' = 'in') => {
-    const id = ++logCounterRef.current;
-    const time = new Date().toLocaleTimeString('mk-MK', { hour12: false });
-    setMonitorLogs((prev) => [{ id, time, text, kind }, ...prev].slice(0, 20));
-  }, []);
+  const appendLog = useCallback(
+    (text: string, kind: 'in' | 'out' | 'sys' = 'in') => {
+      const id = ++logCounterRef.current;
+      const time = formatLogTime();
+      const next = [{ id, time, text, kind }, ...monitorLogsRef.current];
+      if (next.length > 20) next.length = 20;
+      monitorLogsRef.current = next;
+      if (editOpenRef.current) {
+        uiDirtyRef.current.logs = true;
+        scheduleUiFlush();
+      }
+    },
+    [scheduleUiFlush]
+  );
 
   const ensureSynth = useCallback((): SynthContextState | null => {
-    if (synthRef.current) return synthRef.current;
+    if (synthRef.current) {
+      if (synthRef.current.ctx.state === 'closed') {
+        synthRef.current = null;
+      } else {
+        return synthRef.current;
+      }
+    }
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return null;
-    const ctx = new AudioCtx();
-    const master = ctx.createGain();
-    master.gain.value = 0.55;
-    master.connect(ctx.destination);
-    const state: SynthContextState = { ctx, master, voices: new Map() };
-    synthRef.current = state;
-    return state;
+    try {
+      const ctx = new AudioCtx();
+      const master = ctx.createGain();
+      master.gain.value = 0.55;
+      master.connect(ctx.destination);
+      const state: SynthContextState = { ctx, master, voices: new Map() };
+      synthRef.current = state;
+      return state;
+    } catch {
+      return null;
+    }
   }, []);
 
   const synthNoteOn = useCallback(
     (midi: number, velocity: number, isHarm: boolean) => {
+      if (!Number.isFinite(midi) || midi < 0 || midi > 127) return;
       const s = ensureSynth();
-      if (!s) return;
+      if (!s || s.ctx.state === 'closed') return;
       if (s.ctx.state === 'suspended') {
-        void s.ctx.resume();
+        void s.ctx.resume().catch(() => {});
       }
-      const freq = 440 * Math.pow(2, (midi - 69) / 12);
-      const now = s.ctx.currentTime;
-      const gain = s.ctx.createGain();
-      const baseVol = (velocity / 127) * (isHarm ? 0.28 : 0.32);
-      const scale = isHarm
-        ? settingsRef.current.sameVel
-          ? 1
-          : harmonyGainCurve(settingsRef.current.harmonyPct)
-        : 1;
+      const key = `${midi}:${isHarm ? 'h' : 'm'}`;
+      const existing = s.voices.get(key);
+      if (existing) {
+        stopAndDisconnectVoice(existing);
+        s.voices.delete(key);
+      }
 
-      gain.gain.setValueAtTime(0, now);
-      gain.gain.linearRampToValueAtTime(baseVol * scale, now + 0.012);
-      gain.gain.setValueAtTime(baseVol * scale, now + 0.25);
+      while (s.voices.size >= MAX_SYNTH_VOICES) {
+        let oldestKey: string | null = null;
+        let oldestAt = Infinity;
+        s.voices.forEach((voice, k) => {
+          if (voice.startedAt < oldestAt) {
+            oldestAt = voice.startedAt;
+            oldestKey = k;
+          }
+        });
+        if (!oldestKey) break;
+        const oldestVoice = s.voices.get(oldestKey);
+        if (oldestVoice) stopAndDisconnectVoice(oldestVoice);
+        s.voices.delete(oldestKey);
+      }
 
-      const osc1 = s.ctx.createOscillator();
-      osc1.type = 'sawtooth';
-      osc1.frequency.value = freq;
+      try {
+        const freq = 440 * Math.pow(2, (midi - 69) / 12);
+        const now = s.ctx.currentTime;
+        const gain = s.ctx.createGain();
+        const baseVol = (Math.max(0, Math.min(127, velocity)) / 127) * (isHarm ? 0.28 : 0.32);
+        const scale = isHarm
+          ? settingsRef.current.sameVel
+            ? 1
+            : harmonyGainCurve(settingsRef.current.harmonyPct)
+          : 1;
 
-      const osc2 = s.ctx.createOscillator();
-      osc2.type = 'sine';
-      osc2.frequency.value = freq;
+        gain.gain.setValueAtTime(0, now);
+        gain.gain.linearRampToValueAtTime(baseVol * scale, now + 0.012);
+        gain.gain.setValueAtTime(baseVol * scale, now + 0.25);
 
-      const filter = s.ctx.createBiquadFilter();
-      filter.type = 'lowpass';
-      filter.frequency.value = 2400;
-      filter.Q.value = 1.2;
+        const osc1 = s.ctx.createOscillator();
+        osc1.type = 'sawtooth';
+        osc1.frequency.value = freq;
 
-      osc1.connect(filter);
-      osc2.connect(filter);
-      filter.connect(gain);
-      gain.connect(s.master);
+        const osc2 = s.ctx.createOscillator();
+        osc2.type = 'sine';
+        osc2.frequency.value = freq;
 
-      osc1.start(now);
-      osc2.start(now);
-      s.voices.set(`${midi}:${isHarm ? 'h' : 'm'}`, { osc1, osc2, gain, baseVol, isHarm });
+        const filter = s.ctx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.value = 2400;
+        filter.Q.value = 1.2;
+
+        osc1.connect(filter);
+        osc2.connect(filter);
+        filter.connect(gain);
+        gain.connect(s.master);
+
+        const voice: SynthVoice = {
+          osc1,
+          osc2,
+          filter,
+          gain,
+          baseVol,
+          isHarm,
+          key,
+          startedAt: Date.now(),
+          stopped: false,
+        };
+
+        osc1.onended = () => {
+          voice.stopped = true;
+          try {
+            osc1.disconnect();
+            osc2.disconnect();
+            filter.disconnect();
+            gain.disconnect();
+          } catch {
+            // ignore
+          }
+          if (s.voices.get(key) === voice) {
+            s.voices.delete(key);
+          }
+        };
+
+        osc1.start(now);
+        osc2.start(now);
+        s.voices.set(key, voice);
+      } catch {
+        // ignore audio scheduling errors on overloaded devices
+      }
     },
     [ensureSynth]
   );
 
   const synthNoteOff = useCallback((midi: number, isHarm: boolean) => {
     const s = synthRef.current;
-    if (!s) return;
+    if (!s || s.ctx.state === 'closed') return;
     const key = `${midi}:${isHarm ? 'h' : 'm'}`;
     const v = s.voices.get(key);
     if (!v) return;
+    s.voices.delete(key);
+    if (v.stopped) return;
+    v.stopped = true;
     const now = s.ctx.currentTime;
     try {
       v.gain.gain.cancelScheduledValues(now);
-      v.gain.gain.setValueAtTime(v.gain.gain.value, now);
-      v.gain.gain.linearRampToValueAtTime(0, now + 0.08);
-      v.osc1.stop(now + 0.1);
-      v.osc2.stop(now + 0.1);
+      v.gain.gain.setValueAtTime(Math.max(0.0001, v.gain.gain.value), now);
+      v.gain.gain.linearRampToValueAtTime(0, now + 0.05);
+      v.osc1.stop(now + 0.06);
+      v.osc2.stop(now + 0.06);
     } catch {
-      // ignore
+      stopAndDisconnectVoice(v);
+      return;
     }
-    s.voices.delete(key);
+    if (s.ctx.state !== 'running') {
+      stopAndDisconnectVoice(v);
+    }
   }, []);
 
   const sendRawMidi = useCallback((bytes: number[]) => {
+    if (!bytes || bytes.length < 2) return;
+    const b0 = (bytes[0] ?? 0) & 0xff;
+    const b1 = (bytes[1] ?? 0) & 0x7f;
+    const b2 = (bytes[2] ?? 0) & 0x7f;
     const out = activeMidiOutRef.current;
     if (out) {
       try {
-        out.send(bytes);
+        out.send(bytes.length === 2 ? [b0, b1] : [b0, b1, b2]);
       } catch {
         // ignore
       }
       return;
     }
-    if (window.AndroidMidi?.sendMidi && bytes.length >= 2) {
+    if (window.AndroidMidi?.sendMidi) {
       try {
-        window.AndroidMidi.sendMidi(bytes[0] ?? 0, bytes[1] ?? 0, bytes[2] ?? 0);
+        window.AndroidMidi.sendMidi(b0, b1, b2);
       } catch {
         // ignore
       }
@@ -576,11 +777,11 @@ export default function App() {
   // Smoothly update live harmony gain on held synth notes and CC 11 on separate harmony MIDI channel
   useEffect(() => {
     const s = synthRef.current;
-    if (s) {
+    if (s && s.ctx.state !== 'closed') {
       const now = s.ctx.currentTime;
       const scale = sameVel ? 1 : harmonyGainCurve(harmonyPct);
       s.voices.forEach((v) => {
-        if (v.isHarm) {
+        if (v.isHarm && !v.stopped) {
           try {
             v.gain.gain.setTargetAtTime(v.baseVol * scale, now, 0.02);
           } catch {
@@ -590,7 +791,11 @@ export default function App() {
       });
     }
     if (selectedOutputId && !sameInstrument && effectiveHarmonyChannel !== midiChannel) {
-      sendRawMidi([0xb0 | effectiveHarmonyChannel, 11, harmonyCc11Value(harmonyPct)]);
+      const cc11 = harmonyCc11Value(harmonyPct);
+      sendRawMidi([0xb0 | effectiveHarmonyChannel, 11, cc11]);
+      lastHarmCc11Ref.current = { ch: effectiveHarmonyChannel, val: cc11 };
+    } else {
+      lastHarmCc11Ref.current = null;
     }
   }, [
     harmonyPct,
@@ -603,15 +808,9 @@ export default function App() {
   ]);
 
   const syncActiveHarmonyDisplay = useCallback(() => {
-    const notes = new Set<number>();
-    harmonyRefCountRef.current.forEach((count, key) => {
-      if (count > 0) {
-        const noteNum = Number(key.split(':')[1]);
-        if (Number.isFinite(noteNum)) notes.add(noteNum);
-      }
-    });
-    setActiveHarmonies(Array.from(notes));
-  }, []);
+    uiDirtyRef.current.harm = true;
+    scheduleUiFlush();
+  }, [scheduleUiFlush]);
 
   const releaseNoteVoices = useCallback(
     (midi: number, source: 'midi' | 'screen') => {
@@ -623,10 +822,10 @@ export default function App() {
       const harmCh = entry?.harmChannel ?? settingsRef.current.harmonyChannel;
       const origCh = entry?.origChannel ?? settingsRef.current.midiChannel;
       const effSource = entry?.source ?? source;
-      const shouldSendOrigOff = effSource === 'screen' || Boolean(entry?.sentThru);
+      const shouldSendOrigOff = effSource === 'screen' || Boolean(entry?.sentOrig);
 
       activeNoteMapRef.current.delete(midi);
-      setHeldNotes(Array.from(activeNoteMapRef.current.keys()));
+      uiDirtyRef.current.held = true;
 
       if (shouldSendOrigOff) {
         const stillUsedByHarmOnSameCh =
@@ -645,10 +844,10 @@ export default function App() {
           harmonyOnAtRef.current.delete(refKey);
           stoppedHarmonies.push(h);
           const origEntryForH = activeNoteMapRef.current.get(h);
-          const stillHeldViaThruOnSameCh = Boolean(
-            origEntryForH && origEntryForH.sentThru && origEntryForH.origChannel === harmCh
+          const stillHeldOrigOnSameCh = Boolean(
+            origEntryForH && origEntryForH.sentOrig && origEntryForH.origChannel === harmCh
           );
-          if (!stillHeldViaThruOnSameCh) {
+          if (!stillHeldOrigOnSameCh) {
             sendRawMidi([128 + harmCh, h, 0]);
           }
           synthNoteOff(h, true);
@@ -659,10 +858,11 @@ export default function App() {
 
       syncActiveHarmonyDisplay();
       synthNoteOff(midi, false);
+      scheduleUiFlush();
 
       return stoppedHarmonies;
     },
-    [sendRawMidi, syncActiveHarmonyDisplay, synthNoteOff]
+    [scheduleUiFlush, sendRawMidi, syncActiveHarmonyDisplay, synthNoteOff]
   );
 
   const releaseHeldHarmoniesOnSustainUp = useCallback(() => {
@@ -695,20 +895,32 @@ export default function App() {
     if (toStop.size === 0 && activeNoteMapRef.current.size === 0) return;
 
     toStop.forEach(({ harmCh, h }) => {
-      sendRawMidi([128 + harmCh, h, 0]);
-      synthNoteOff(h, true);
+      if (harmCh >= 0 && h >= 0) {
+        sendRawMidi([128 + harmCh, h, 0]);
+        synthNoteOff(h, true);
+      }
+    });
+
+    activeNoteMapRef.current.forEach((entry, midi) => {
+      if (entry.source === 'screen' || entry.sentOrig) {
+        sendRawMidi([128 + entry.origChannel, midi, 0]);
+      }
+      synthNoteOff(midi, false);
     });
 
     harmonyRefCountRef.current.clear();
     harmonyOnAtRef.current.clear();
     activeNoteMapRef.current.clear();
-    setHeldNotes([]);
+    screenPointerNotesRef.current.clear();
+    uiDirtyRef.current.held = true;
     syncActiveHarmonyDisplay();
+    scheduleUiFlush();
     appendLog('CC 64 = 0 → All tercia notes OFF & map cleared', 'sys');
-  }, [appendLog, sendRawMidi, syncActiveHarmonyDisplay, synthNoteOff]);
+  }, [appendLog, scheduleUiFlush, sendRawMidi, syncActiveHarmonyDisplay, synthNoteOff]);
 
   const handleNoteOn = useCallback(
     (midi: number, velocity: number, source: 'midi' | 'screen') => {
+      if (!Number.isFinite(midi) || midi < 0 || midi > 127) return;
       const start = performance.now();
       const cfg = settingsRef.current;
 
@@ -716,93 +928,129 @@ export default function App() {
         releaseNoteVoices(midi, source);
       }
 
+      // Collect notes to evict for Mono / voice limit, but DO NOT release them yet.
+      // Sending the new Note ON before the evicted Note OFF preserves legato glide on
+      // mono instruments with portamento and avoids re-triggering identical harmony notes.
       const maxLimit =
         maxNotesRef.current === 'unlimited' ? null : Number(maxNotesRef.current);
+      const evicted: { midi: number; source: 'midi' | 'screen' }[] = [];
       if (maxLimit !== null && activeNoteMapRef.current.size >= maxLimit) {
         if (maxLimit === 1 || notePriorityRef.current === 'last') {
-          while (activeNoteMapRef.current.size >= maxLimit) {
-            const oldestNote = activeNoteMapRef.current.keys().next().value;
-            if (oldestNote === undefined) break;
-            const oldestSource = activeNoteMapRef.current.get(oldestNote)?.source ?? source;
-            releaseNoteVoices(oldestNote, oldestSource);
+          const needToEvict = activeNoteMapRef.current.size - maxLimit + 1;
+          for (const [k, entry] of activeNoteMapRef.current.entries()) {
+            if (evicted.length >= needToEvict) break;
+            evicted.push({ midi: k, source: entry.source });
           }
         } else {
           return;
         }
       }
 
-      const rawHarmonies = computeHarmony(midi, cfg);
+      const rawHarmonies = Array.from(new Set(computeHarmony(midi, cfg)));
       const sendOrig = source === 'screen' || midiThruRef.current;
       const harmCh = cfg.harmonyChannel;
       const origCh = cfg.midiChannel;
       const harmVel = computeHarmonyVelocity(velocity, cfg.harmonyPct, cfg.sameVel);
       const playedHarmonies = harmVel > 0 ? rawHarmonies : [];
+      const nowMs = Date.now();
 
       activeNoteMapRef.current.set(midi, {
         harmonies: playedHarmonies,
         harmChannel: harmCh,
         origChannel: origCh,
         sentThru: midiThruRef.current,
+        sentOrig: sendOrig,
         source,
+        startedAt: nowMs,
       });
-      setHeldNotes(Array.from(activeNoteMapRef.current.keys()));
-      setLastPlayed(midi);
-      setLastHarm(playedHarmonies[0] ?? null);
+      lastPlayedRef.current = midi;
+      lastHarmRef.current = playedHarmonies[0] ?? null;
+      uiDirtyRef.current.held = true;
+      uiDirtyRef.current.last = true;
 
       if (sendOrig) {
         sendRawMidi([144 + origCh, midi, velocity]);
       }
 
       if (harmCh !== origCh && playedHarmonies.length > 0 && !cfg.sameVel) {
-        sendRawMidi([0xb0 | harmCh, 11, harmonyCc11Value(cfg.harmonyPct)]);
+        const cc11 = harmonyCc11Value(cfg.harmonyPct);
+        const last = lastHarmCc11Ref.current;
+        if (!last || last.ch !== harmCh || last.val !== cc11) {
+          sendRawMidi([0xb0 | harmCh, 11, cc11]);
+          lastHarmCc11Ref.current = { ch: harmCh, val: cc11 };
+        }
       }
 
+      const synthHarmToStart: number[] = [];
       playedHarmonies.forEach((h) => {
         const refKey = `${harmCh}:${h}`;
         const prevCount = harmonyRefCountRef.current.get(refKey) ?? 0;
         harmonyRefCountRef.current.set(refKey, prevCount + 1);
-        harmonyOnAtRef.current.set(refKey, Date.now());
-        sendRawMidi([144 + harmCh, h, harmVel]);
+        harmonyOnAtRef.current.set(refKey, nowMs);
+        // Only send Note ON if this harmony pitch is not already sounding (keeps mono legato smooth)
+        if (prevCount === 0) {
+          sendRawMidi([144 + harmCh, h, harmVel]);
+          synthHarmToStart.push(h);
+        }
       });
-
-      syncActiveHarmonyDisplay();
 
       if (cfg.synthOn) {
         synthNoteOn(midi, velocity, false);
-        playedHarmonies.forEach((h) => {
+        synthHarmToStart.forEach((h) => {
           synthNoteOn(h, velocity, true);
         });
       }
 
+      // Now release evicted notes AFTER new Note ON so mono portamento glides seamlessly
+      // and shared harmony pitches (e.g. C→E then C#→E) stay held with zero re-attack.
+      for (let i = 0; i < evicted.length; i++) {
+        releaseNoteVoices(evicted[i].midi, evicted[i].source);
+      }
+
+      syncActiveHarmonyDisplay();
+
       const elapsed = Math.round(performance.now() - start);
-      setLatencyMs(elapsed);
-      appendLog(
-        `NOTE ON ${formatMidiNote(midi)} (${midi}) → ${
-          playedHarmonies.map((h) => formatMidiNote(h)).join(', ') || '—'
-        }`,
-        'in'
-      );
-      if (playedHarmonies.length > 0) {
+      latencyMsRef.current = elapsed;
+      scheduleUiFlush();
+      if (editOpenRef.current) {
         appendLog(
-          `OUT CH${harmCh + 1}: ${playedHarmonies
-            .map((h) => formatMidiNote(h))
-            .join(', ')} • ${elapsed} ms`,
-          'out'
+          `NOTE ON ${formatMidiNote(midi)} (${midi}) → ${
+            playedHarmonies.map((h) => formatMidiNote(h)).join(', ') || '—'
+          }`,
+          'in'
         );
+        if (playedHarmonies.length > 0) {
+          appendLog(
+            `OUT CH${harmCh + 1}: ${playedHarmonies
+              .map((h) => formatMidiNote(h))
+              .join(', ')} • ${elapsed} ms`,
+            'out'
+          );
+        }
       }
     },
-    [appendLog, releaseNoteVoices, sendRawMidi, syncActiveHarmonyDisplay, synthNoteOn]
+    [
+      appendLog,
+      releaseNoteVoices,
+      scheduleUiFlush,
+      sendRawMidi,
+      syncActiveHarmonyDisplay,
+      synthNoteOn,
+    ]
   );
 
   const handleNoteOff = useCallback(
     (midi: number, source: 'midi' | 'screen') => {
+      if (!Number.isFinite(midi) || midi < 0 || midi > 127) return;
       const stoppedHarmonies = releaseNoteVoices(midi, source);
-      appendLog(
-        `NOTE OFF ${formatMidiNote(midi)} → off ${
-          stoppedHarmonies.map((h) => formatMidiNote(h)).join(', ') || '—'
-        }`,
-        'in'
-      );
+      if (editOpenRef.current) {
+        appendLog(
+          `NOTE OFF ${formatMidiNote(midi)} → off ${
+            stoppedHarmonies.map((h) => formatMidiNote(h)).join(', ') || '—'
+          }`,
+          'in'
+        );
+      }
     },
     [appendLog, releaseNoteVoices]
   );
@@ -814,29 +1062,54 @@ export default function App() {
 
       const cmd = status & 0xf0;
       const inCh = status & 0x0f;
+      const note = d1 & 0x7f;
+      const vel = d2 & 0x7f;
       const cfg = settingsRef.current;
 
       if (inCh === 9) return;
-      if (cfg.harmonyChannel !== cfg.midiChannel && inCh === cfg.harmonyChannel) return;
-      if (filterMidiChannelRef.current && inCh !== cfg.midiChannel) return;
+      const isNoteOff = cmd === 0x80 || (cmd === 0x90 && vel === 0);
+      const trackedSameChannel = activeNoteMapRef.current.get(note)?.origChannel === inCh;
 
-      // Only process Note ON (0x90), Note OFF (0x80), and CC 64 Sustain (0xB0 with d1 === 64).
-      // Ignore Aftertouch (0xA0, 0xD0), Pitch Bend (0xE0), Program Change (0xC0), and other CCs.
-      if (cmd === 0x90 && d2 > 0) {
-        handleNoteOn(d1, d2, 'midi');
-      } else if (cmd === 0x80 || (cmd === 0x90 && d2 === 0)) {
-        handleNoteOff(d1, 'midi');
-      } else if (cmd === 0xb0 && d1 === 64) {
+      if (cfg.harmonyChannel !== cfg.midiChannel && inCh === cfg.harmonyChannel) {
+        if (!(isNoteOff && trackedSameChannel)) return;
+      }
+      if (filterMidiChannelRef.current && inCh !== cfg.midiChannel) {
+        if (!(isNoteOff && trackedSameChannel)) return;
+      }
+
+      if (cmd === 0x90 && vel > 0) {
+        handleNoteOn(note, vel, 'midi');
+      } else if (isNoteOff) {
+        handleNoteOff(note, 'midi');
+      } else if (cmd === 0xb0 && note === 64) {
         if (midiThruRef.current) {
-          sendRawMidi([0xb0 | cfg.midiChannel, 64, d2]);
+          sendRawMidi([0xb0 | cfg.midiChannel, 64, vel]);
         }
         if (!midiThruRef.current || cfg.harmonyChannel !== cfg.midiChannel) {
-          sendRawMidi([0xb0 | cfg.harmonyChannel, 64, d2]);
+          sendRawMidi([0xb0 | cfg.harmonyChannel, 64, vel]);
         }
-        if (d2 === 0) {
+        if (vel === 0) {
           releaseHeldHarmoniesOnSustainUp();
         }
-        appendLog(`CH${inCh + 1} CC 64 = ${d2}`, 'in');
+        if (editOpenRef.current) {
+          appendLog(`CH${inCh + 1} CC 64 = ${vel}`, 'in');
+        }
+      } else if (cmd === 0xe0) {
+        // Mirror Pitch Bend so mono leads + harmony bend together in unison
+        if (midiThruRef.current) {
+          sendRawMidi([0xe0 | cfg.midiChannel, note, vel]);
+        }
+        if (cfg.harmonyChannel !== cfg.midiChannel) {
+          sendRawMidi([0xe0 | cfg.harmonyChannel, note, vel]);
+        }
+      } else if (cmd === 0xb0 && (note === 1 || note === 5 || note === 65)) {
+        // Mirror Modulation (CC 1), Portamento Time (CC 5), and Portamento ON/OFF (CC 65)
+        if (midiThruRef.current) {
+          sendRawMidi([0xb0 | cfg.midiChannel, note, vel]);
+        }
+        if (cfg.harmonyChannel !== cfg.midiChannel) {
+          sendRawMidi([0xb0 | cfg.harmonyChannel, note, vel]);
+        }
       }
     },
     [appendLog, handleNoteOff, handleNoteOn, releaseHeldHarmoniesOnSustainUp, sendRawMidi]
@@ -846,12 +1119,15 @@ export default function App() {
     if (midiRxDrainingRef.current) return;
     midiRxDrainingRef.current = true;
     try {
-      while (midiRxQueueRef.current.length > 0) {
-        const msg = midiRxQueueRef.current.shift();
+      const queue = midiRxQueueRef.current;
+      let head = 0;
+      while (head < queue.length) {
+        const msg = queue[head++];
         if (msg) {
           handleIncomingMidiData(msg[0], msg[1], msg[2]);
         }
       }
+      queue.length = 0;
     } finally {
       midiRxDrainingRef.current = false;
     }
@@ -861,10 +1137,21 @@ export default function App() {
     (status: number, d1: number, d2: number) => {
       if (status >= 0xf0) return;
       const cmd = status & 0xf0;
-      const keep = cmd === 0x90 || cmd === 0x80 || (cmd === 0xb0 && d1 === 64);
+      const note = d1 & 0x7f;
+      const vel = d2 & 0x7f;
+      const keep =
+        cmd === 0x90 ||
+        cmd === 0x80 ||
+        cmd === 0xe0 ||
+        (cmd === 0xb0 && (note === 64 || note === 1 || note === 5 || note === 65));
       if (!keep) return;
 
-      midiRxQueueRef.current.push([status, d1, d2]);
+      const isUrgent =
+        cmd === 0x80 || (cmd === 0x90 && vel === 0) || (cmd === 0xb0 && note === 64 && vel === 0);
+      if (midiRxQueueRef.current.length >= MAX_MIDI_QUEUE_SIZE && !isUrgent) {
+        return;
+      }
+      midiRxQueueRef.current.push([status & 0xff, note, vel]);
       drainMidiQueue();
     },
     [drainMidiQueue]
@@ -873,62 +1160,138 @@ export default function App() {
   const enqueueMidiBatch = useCallback(
     (batch: [number, number, number][]) => {
       if (!Array.isArray(batch) || batch.length === 0) return;
+      let latestPbStatus = -1;
+      let latestPbD1 = 0;
+      let latestPbD2 = 0;
       for (let i = 0; i < batch.length; i++) {
         const msg = batch[i];
         if (!Array.isArray(msg) || msg.length < 2) continue;
-        const status = msg[0] ?? 0;
+        const status = (msg[0] ?? 0) & 0xff;
         if (status >= 0xf0) continue;
-        const d1 = msg[1] ?? 0;
-        const d2 = msg[2] ?? 0;
+        const note = (msg[1] ?? 0) & 0x7f;
+        const vel = (msg[2] ?? 0) & 0x7f;
         const cmd = status & 0xf0;
-        if (cmd === 0x90 || cmd === 0x80 || (cmd === 0xb0 && d1 === 64)) {
-          midiRxQueueRef.current.push([status, d1, d2]);
+        if (cmd === 0xe0) {
+          latestPbStatus = status;
+          latestPbD1 = note;
+          latestPbD2 = vel;
+          continue;
         }
+        const keep =
+          cmd === 0x90 ||
+          cmd === 0x80 ||
+          (cmd === 0xb0 && (note === 64 || note === 1 || note === 5 || note === 65));
+        if (!keep) continue;
+        const isUrgent =
+          cmd === 0x80 || (cmd === 0x90 && vel === 0) || (cmd === 0xb0 && note === 64 && vel === 0);
+        if (midiRxQueueRef.current.length >= MAX_MIDI_QUEUE_SIZE && !isUrgent) {
+          continue;
+        }
+        midiRxQueueRef.current.push([status, note, vel]);
+      }
+      if (latestPbStatus >= 0) {
+        midiRxQueueRef.current.push([latestPbStatus, latestPbD1, latestPbD2]);
       }
       drainMidiQueue();
     },
     [drainMidiQueue]
   );
 
-  // 4-second Watchdog: auto-send Note OFF if any tercia note stays ON > 4 seconds without Note OFF
+  // Watchdog: auto-release stuck harmony notes (>4s), stuck held notes (>6s), and orphaned synth voices
   useEffect(() => {
     const timer = setInterval(() => {
       const now = Date.now();
-      const expired: { refKey: string; harmCh: number; h: number }[] = [];
+      let changed = false;
+      const expiredHarmonies: { refKey: string; harmCh: number; h: number }[] = [];
 
       harmonyOnAtRef.current.forEach((startedAt, refKey) => {
-        if (now - startedAt > 4000) {
+        if (now - startedAt > STUCK_HARMONY_TIMEOUT_MS) {
           const [chStr, noteStr] = refKey.split(':');
           const harmCh = Number(chStr);
           const h = Number(noteStr);
           if (Number.isFinite(harmCh) && Number.isFinite(h)) {
-            expired.push({ refKey, harmCh, h });
+            expiredHarmonies.push({ refKey, harmCh, h });
           } else {
             harmonyOnAtRef.current.delete(refKey);
           }
         }
       });
 
-      if (expired.length === 0) return;
-
-      expired.forEach(({ refKey, harmCh, h }) => {
-        harmonyOnAtRef.current.delete(refKey);
-        harmonyRefCountRef.current.delete(refKey);
-        sendRawMidi([128 + harmCh, h, 0]);
-        synthNoteOff(h, true);
-        activeNoteMapRef.current.forEach((entry) => {
-          if (entry.harmChannel === harmCh && entry.harmonies.includes(h)) {
-            entry.harmonies = entry.harmonies.filter((n) => n !== h);
-          }
+      if (expiredHarmonies.length > 0) {
+        changed = true;
+        expiredHarmonies.forEach(({ refKey, harmCh, h }) => {
+          harmonyOnAtRef.current.delete(refKey);
+          harmonyRefCountRef.current.delete(refKey);
+          sendRawMidi([128 + harmCh, h, 0]);
+          synthNoteOff(h, true);
+          activeNoteMapRef.current.forEach((entry) => {
+            if (entry.harmChannel === harmCh && entry.harmonies.includes(h)) {
+              entry.harmonies = entry.harmonies.filter((n) => n !== h);
+            }
+          });
+          appendLog(`Watchdog OFF ${formatMidiNote(h)} (CH${harmCh + 1})`, 'sys');
         });
-        appendLog(`Watchdog OFF ${formatMidiNote(h)} (CH${harmCh + 1})`, 'sys');
+      }
+
+      const expiredOrig: { midi: number; source: 'midi' | 'screen' }[] = [];
+      activeNoteMapRef.current.forEach((entry, midi) => {
+        if (now - entry.startedAt > STUCK_NOTE_TIMEOUT_MS) {
+          expiredOrig.push({ midi, source: entry.source });
+        }
       });
 
-      syncActiveHarmonyDisplay();
+      if (expiredOrig.length > 0) {
+        changed = true;
+        expiredOrig.forEach(({ midi, source }) => {
+          releaseNoteVoices(midi, source);
+          appendLog(`Watchdog note OFF ${formatMidiNote(midi)}`, 'sys');
+        });
+      }
+
+      const s = synthRef.current;
+      if (s && s.voices.size > 0) {
+        const orphaned: string[] = [];
+        s.voices.forEach((voice, key) => {
+          if (voice.isHarm) {
+            const parts = key.split(':');
+            const noteNum = Number(parts[0]);
+            let stillActive = false;
+            harmonyRefCountRef.current.forEach((count, refKey) => {
+              if (count > 0 && Number(refKey.split(':')[1]) === noteNum) {
+                stillActive = true;
+              }
+            });
+            if (!stillActive) orphaned.push(key);
+          } else {
+            const noteNum = Number(key.split(':')[0]);
+            if (!activeNoteMapRef.current.has(noteNum)) {
+              orphaned.push(key);
+            }
+          }
+        });
+        orphaned.forEach((key) => {
+          const v = s.voices.get(key);
+          if (v) stopAndDisconnectVoice(v);
+          s.voices.delete(key);
+        });
+      }
+
+      if (changed) {
+        uiDirtyRef.current.held = true;
+        syncActiveHarmonyDisplay();
+        scheduleUiFlush();
+      }
     }, 400);
 
     return () => clearInterval(timer);
-  }, [appendLog, sendRawMidi, syncActiveHarmonyDisplay, synthNoteOff]);
+  }, [
+    appendLog,
+    releaseNoteVoices,
+    scheduleUiFlush,
+    sendRawMidi,
+    syncActiveHarmonyDisplay,
+    synthNoteOff,
+  ]);
 
   // Keep Screen Awake while app is open (Screen Wake Lock API)
   useEffect(() => {
@@ -993,20 +1356,24 @@ export default function App() {
 
           if (ins.length > 0 && !ins.some((i) => i.id === selectedInputRef.current)) {
             selectedInputRef.current = ins[0].id;
+            androidSelectedInputRef.current = ins[0].id;
             setSelectedInputId(ins[0].id);
             androidMidi.selectInput?.(ins[0].id);
           }
           if (ins.length === 0) {
             selectedInputRef.current = '';
+            androidSelectedInputRef.current = '';
             setSelectedInputId('');
           }
           if (outs.length > 0 && !outs.some((o) => o.id === selectedOutputRef.current)) {
             selectedOutputRef.current = outs[0].id;
+            androidSelectedOutputRef.current = outs[0].id;
             setSelectedOutputId(outs[0].id);
             androidMidi.selectOutput?.(outs[0].id);
           }
           if (outs.length === 0) {
             selectedOutputRef.current = '';
+            androidSelectedOutputRef.current = '';
             setSelectedOutputId('');
           }
 
@@ -1235,37 +1602,104 @@ export default function App() {
     if (firstSlot) applySlotConfig(firstSlot.cfg);
   };
 
-  const handlePanic = () => {
-    midiRxQueueRef.current = [];
-    for (let ch = 0; ch < 16; ch++) {
-      sendRawMidi([176 + ch, 120, 0]);
-      sendRawMidi([176 + ch, 123, 0]);
-      sendRawMidi([176 + ch, 64, 0]);
-      for (let n = 0; n < 128; n++) {
-        sendRawMidi([128 + ch, n, 0]);
-      }
-    }
-    activeNoteMapRef.current.clear();
-    harmonyRefCountRef.current.clear();
-    harmonyOnAtRef.current.clear();
-    setHeldNotes([]);
-    setActiveHarmonies([]);
-    setLastPlayed(null);
-    setLastHarm(null);
-    const s = synthRef.current;
-    if (s) {
-      s.voices.forEach((v) => {
-        try {
-          v.osc1.stop();
-          v.osc2.stop();
-        } catch {
-          // ignore
+  const releaseAllActiveNotes = useCallback(
+    (logMessage?: string) => {
+      midiRxQueueRef.current.length = 0;
+
+      const sentOff = new Set<string>();
+      const sendOffOnce = (ch: number, note: number) => {
+        const key = `${ch}:${note}`;
+        if (sentOff.has(key)) return;
+        sentOff.add(key);
+        sendRawMidi([128 + (ch & 0x0f), note & 0x7f, 0]);
+      };
+
+      activeNoteMapRef.current.forEach((entry, midi) => {
+        if (entry.source === 'screen' || entry.sentOrig) {
+          sendOffOnce(entry.origChannel, midi);
+        }
+        entry.harmonies.forEach((h) => sendOffOnce(entry.harmChannel, h));
+      });
+      harmonyRefCountRef.current.forEach((_, refKey) => {
+        const [chStr, noteStr] = refKey.split(':');
+        const ch = Number(chStr);
+        const note = Number(noteStr);
+        if (Number.isFinite(ch) && Number.isFinite(note)) {
+          sendOffOnce(ch, note);
         }
       });
-      s.voices.clear();
+
+      activeNoteMapRef.current.clear();
+      harmonyRefCountRef.current.clear();
+      harmonyOnAtRef.current.clear();
+      screenPointerNotesRef.current.clear();
+      lastPlayedRef.current = null;
+      lastHarmRef.current = null;
+      uiDirtyRef.current.held = false;
+      uiDirtyRef.current.harm = false;
+      uiDirtyRef.current.last = false;
+      setHeldNotes([]);
+      setActiveHarmonies([]);
+      setLastPlayed(null);
+      setLastHarm(null);
+
+      const s = synthRef.current;
+      if (s) {
+        s.voices.forEach((v) => stopAndDisconnectVoice(v));
+        s.voices.clear();
+      }
+      if (logMessage) {
+        appendLog(logMessage, 'sys');
+      }
+    },
+    [appendLog, sendRawMidi]
+  );
+
+  const handlePanic = useCallback(() => {
+    releaseAllActiveNotes();
+
+    if (window.AndroidMidi?.sendPanic) {
+      try {
+        window.AndroidMidi.sendPanic();
+      } catch {
+        // ignore
+      }
+    } else {
+      for (let ch = 0; ch < 16; ch++) {
+        sendRawMidi([176 + ch, 120, 0]);
+        sendRawMidi([176 + ch, 123, 0]);
+        sendRawMidi([176 + ch, 64, 0]);
+      }
     }
     appendLog('PANIC — CC 120 + CC 123 All Sound/Notes Off', 'sys');
-  };
+  }, [appendLog, releaseAllActiveNotes, sendRawMidi]);
+
+  // Safety release when app loses focus or goes to background
+  useEffect(() => {
+    const handleBlur = () => {
+      if (activeNoteMapRef.current.size > 0 || (synthRef.current?.voices.size ?? 0) > 0) {
+        releaseAllActiveNotes();
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        handleBlur();
+      }
+    };
+    window.addEventListener('blur', handleBlur);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('blur', handleBlur);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [releaseAllActiveNotes]);
+
+  // Release held notes when MIDI routing/channel/mode switches to avoid orphaned voices
+  useEffect(() => {
+    if (activeNoteMapRef.current.size > 0 || harmonyRefCountRef.current.size > 0) {
+      releaseAllActiveNotes();
+    }
+  }, [midiChannel, harmonyChannel, sameInstrument, harmonyOn, midiThru, releaseAllActiveNotes]);
 
   const openNewScaleCreator = () => {
     if (scaleCreatorOpen && !editingScaleRecordId) {
@@ -1586,6 +2020,12 @@ export default function App() {
     }, 1000);
     return () => clearInterval(timer);
   }, [demoActive]);
+
+  useEffect(() => {
+    if (demoExpired) {
+      handlePanic();
+    }
+  }, [demoExpired, handlePanic]);
 
   const [demoNotice, setDemoNotice] = useState<string>('');
 
@@ -2636,6 +3076,15 @@ export default function App() {
             <div className="absolute inset-0 flex gap-[2px]">
               {testWhiteKeys.map((midi) => {
                 const tone = getTestKeyStyle(midi, true);
+                const releaseScreenKey = (pointerId: number) => {
+                  const held = screenPointerNotesRef.current.get(pointerId);
+                  if (held !== undefined) {
+                    screenPointerNotesRef.current.delete(pointerId);
+                    handleNoteOff(held, 'screen');
+                  } else if (activeNoteMapRef.current.get(midi)?.source === 'screen') {
+                    handleNoteOff(midi, 'screen');
+                  }
+                };
                 return (
                   <button
                     key={midi}
@@ -2644,15 +3093,24 @@ export default function App() {
                     onPointerDown={(e) => {
                       e.preventDefault();
                       try {
-                        (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+                        e.currentTarget.setPointerCapture?.(e.pointerId);
                       } catch {
                         // ignore
                       }
+                      screenPointerNotesRef.current.set(e.pointerId, midi);
                       handleNoteOn(midi, 100, 'screen');
                     }}
-                    onPointerUp={() => handleNoteOff(midi, 'screen')}
-                    onPointerLeave={() => {
-                      if (heldNotes.includes(midi)) handleNoteOff(midi, 'screen');
+                    onPointerUp={(e) => releaseScreenKey(e.pointerId)}
+                    onPointerCancel={(e) => releaseScreenKey(e.pointerId)}
+                    onLostPointerCapture={(e) => releaseScreenKey(e.pointerId)}
+                    onPointerLeave={(e) => {
+                      if (!e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                        const held = screenPointerNotesRef.current.get(e.pointerId);
+                        if (held !== undefined) {
+                          screenPointerNotesRef.current.delete(e.pointerId);
+                          handleNoteOff(held, 'screen');
+                        }
+                      }
                     }}
                     className={`flex-1 border border-key-border/40 rounded-b-lg flex items-end justify-center pb-1.5 text-[10px] font-bold ${tone}`}
                   >
@@ -2671,6 +3129,15 @@ export default function App() {
                   const leftPct = (whitesBefore / totalWhites) * 100;
                   const unitPct = (1 / totalWhites) * 100;
                   const tone = getTestKeyStyle(midi, false);
+                  const releaseScreenKey = (pointerId: number) => {
+                    const held = screenPointerNotesRef.current.get(pointerId);
+                    if (held !== undefined) {
+                      screenPointerNotesRef.current.delete(pointerId);
+                      handleNoteOff(held, 'screen');
+                    } else if (activeNoteMapRef.current.get(midi)?.source === 'screen') {
+                      handleNoteOff(midi, 'screen');
+                    }
+                  };
                   return (
                     <button
                       key={midi}
@@ -2678,9 +3145,26 @@ export default function App() {
                       aria-label={formatMidiNote(midi)}
                       onPointerDown={(e) => {
                         e.preventDefault();
+                        try {
+                          e.currentTarget.setPointerCapture?.(e.pointerId);
+                        } catch {
+                          // ignore
+                        }
+                        screenPointerNotesRef.current.set(e.pointerId, midi);
                         handleNoteOn(midi, 100, 'screen');
                       }}
-                      onPointerUp={() => handleNoteOff(midi, 'screen')}
+                      onPointerUp={(e) => releaseScreenKey(e.pointerId)}
+                      onPointerCancel={(e) => releaseScreenKey(e.pointerId)}
+                      onLostPointerCapture={(e) => releaseScreenKey(e.pointerId)}
+                      onPointerLeave={(e) => {
+                        if (!e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                          const held = screenPointerNotesRef.current.get(e.pointerId);
+                          if (held !== undefined) {
+                            screenPointerNotesRef.current.delete(e.pointerId);
+                            handleNoteOff(held, 'screen');
+                          }
+                        }
+                      }}
                       className={`pointer-events-auto absolute top-0 rounded-b-md border border-key-border text-[9px] font-bold flex items-start justify-center pt-1.5 ${tone}`}
                       style={{
                         left: `calc(${leftPct}% - ${unitPct * 0.32}%)`,
@@ -2779,7 +3263,7 @@ export default function App() {
                   type="button"
                   onClick={() => setSameInstrument((v) => !v)}
                   aria-pressed={sameInstrument}
-                  className={`mb-3 w-full rounded-xl border px-4 py-3 text-left font-black text-[14px] flex items-center justify-between gap-2 transition ${
+                  className={`${sameInstrument ? 'mb-1.5' : 'mb-3'} w-full rounded-xl border px-4 py-3 text-left font-black text-[14px] flex items-center justify-between gap-2 transition ${
                     sameInstrument
                       ? 'bg-harmony/20 border-harmony text-harmony-soft'
                       : 'bg-secondary border-light/15 text-foreground/80'
@@ -2794,6 +3278,11 @@ export default function App() {
                     {sameInstrument ? t.stateOn : t.stateOff}
                   </span>
                 </button>
+                {sameInstrument && (
+                  <p className="mb-3 px-1 text-[12px] leading-snug text-foreground/60">
+                    {t.monoPortamentoTip}
+                  </p>
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <label className="rounded-xl bg-card border border-light/10 p-3 block">
@@ -2979,7 +3468,10 @@ export default function App() {
                   <h3 className="font-black text-[15px]">{t.midiMonitorTitle}</h3>
                   <button
                     type="button"
-                    onClick={() => setMonitorLogs([])}
+                    onClick={() => {
+                      monitorLogsRef.current = [];
+                      setMonitorLogs([]);
+                    }}
                     className="text-[12px] font-bold text-foreground/60 hover:text-foreground"
                   >
                     {t.clearBtn}
