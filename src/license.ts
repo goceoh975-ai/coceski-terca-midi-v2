@@ -103,13 +103,41 @@ export const LICENSE_TEXTS: Record<
 const LICENSE_STORAGE_KEY = 'coceski-terca-license-v1';
 const TERCA_LICENSE_KEY = 'terca-license';
 const TERCA_DEVICE_ID_KEY = 'terca-deviceId';
+const ACTIVATED_STATE = 'ACTIVATED';
+
+function hashLicenseToken(code: string): string {
+  // Deterministic non-reversible token so the raw license code is never kept in localStorage or React state
+  const input = `coceski-terca-salt:${code}`;
+  let h1 = 0xdeadbeef ^ input.length;
+  let h2 = 0x41c6ce57 ^ input.length;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `act:${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+const VALID_LICENSE_TOKENS = new Set(VALID_LICENSES.map((code) => hashLicenseToken(code)));
 
 export function loadSavedLicense(): string | null {
   try {
     const saved = localStorage.getItem(LICENSE_STORAGE_KEY) || localStorage.getItem(TERCA_LICENSE_KEY);
     if (!saved) return null;
-    const normalized = saved.trim().toUpperCase();
-    return VALID_LICENSES.includes(normalized) ? normalized : null;
+    const trimmed = saved.trim();
+    if (VALID_LICENSE_TOKENS.has(trimmed)) {
+      return ACTIVATED_STATE;
+    }
+    const normalized = trimmed.toUpperCase();
+    if (VALID_LICENSES.includes(normalized)) {
+      const token = hashLicenseToken(normalized);
+      localStorage.setItem(LICENSE_STORAGE_KEY, token);
+      localStorage.removeItem(TERCA_LICENSE_KEY);
+      return ACTIVATED_STATE;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -121,12 +149,12 @@ export function activateLicenseCode(rawInput: string): string | null {
     return null;
   }
   try {
-    localStorage.setItem(LICENSE_STORAGE_KEY, normalized);
-    localStorage.setItem(TERCA_LICENSE_KEY, normalized);
+    localStorage.setItem(LICENSE_STORAGE_KEY, hashLicenseToken(normalized));
+    localStorage.removeItem(TERCA_LICENSE_KEY);
   } catch {
     // ignore storage quota errors
   }
-  return normalized;
+  return ACTIVATED_STATE;
 }
 
 export function deactivateLicense(): void {

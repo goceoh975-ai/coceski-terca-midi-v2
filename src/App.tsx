@@ -2062,6 +2062,7 @@ export default function App() {
     setLicenseError('');
     setLicenseDeactivatedNotice(false);
     setLicenseInput('');
+    setShowLicenseInput(false);
   };
 
   const handleConfirmDeactivateLicense = () => {
@@ -2205,16 +2206,16 @@ export default function App() {
           {showLicenseInput && (
             <form onSubmit={handleActivateLicense} className="mt-4 space-y-3 pt-3 border-t border-light/10">
               <input
-                type="text"
+                type="password"
                 value={licenseInput}
                 onChange={(e) => {
                   setLicenseInput(e.target.value);
                   if (licenseError) setLicenseError('');
                 }}
                 placeholder={licText.placeholder}
-                autoComplete="off"
+                autoComplete="new-password"
                 spellCheck={false}
-                className="w-full rounded-xl bg-background border border-light/20 px-4 py-3 font-black mono text-[15px] tracking-wider uppercase text-foreground"
+                className="w-full rounded-xl bg-background border border-light/20 px-4 py-3 font-black mono text-[15px] tracking-wider text-foreground"
               />
 
               {licenseDeactivatedNotice && (
@@ -3507,9 +3508,11 @@ export default function App() {
                     <KeyRound size={16} className="text-primary-bright" />
                     {licText.sectionTitle}
                   </h3>
-                  <span className="mono text-[12px] font-black text-harmony-soft">
-                    {licText.activeLabel}: {licensedCode}
-                  </span>
+                  {licensedCode && (
+                    <span className="text-[12px] font-black text-harmony-soft">
+                      {licText.activeLabel}
+                    </span>
+                  )}
                 </div>
 
                 <div className="mt-3 rounded-xl border-2 border-destructive bg-destructive/20 p-3 space-y-2 text-destructive-soft">
