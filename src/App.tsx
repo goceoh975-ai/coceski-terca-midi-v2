@@ -184,12 +184,6 @@ const harmonyGainCurve = (pct: number): number => {
   return Math.pow(t, 1.35);
 };
 
-const harmonyCc11Value = (pct: number): number => {
-  if (pct <= 0) return 0;
-  const t = Math.max(0, Math.min(1, pct / 100));
-  return Math.max(1, Math.min(127, Math.round(t * 127)));
-};
-
 export default function App() {
   const [lang, setLang] = useState<AppLang>(() => loadLang());
   const t = TRANSLATIONS[lang];
@@ -429,8 +423,6 @@ export default function App() {
   const filterMidiChannelRef = useRef<boolean>(true);
   const midiThruRef = useRef<boolean>(true);
   const demoLockedRef = useRef<boolean>(false);
-  const lastHarmCc11Ref = useRef<{ ch: number; val: number } | null>(null);
-  const lastHarmCc11MapRef = useRef<Map<number, number>>(new Map());
   const sustainDownRef = useRef<boolean>(false);
   const sustainedNotesRef = useRef<Set<number>>(new Set());
   const sentNotesRef = useRef<Set<string>>(new Set());
@@ -790,7 +782,7 @@ export default function App() {
     }
   }, []);
 
-  // Smoothly update live harmony gain on held synth notes and CC 11 on separate harmony MIDI channel
+  // Smoothly update live harmony gain on held internal Web Audio synth notes
   useEffect(() => {
     const s = synthRef.current;
     if (s && s.ctx.state !== 'closed') {
@@ -806,35 +798,7 @@ export default function App() {
         }
       });
     }
-    if (selectedOutputId) {
-      const cc11 = harmonyCc11Value(harmonyPct);
-      const nextMap = new Map<number, number>();
-      [0, 1, 2].forEach((ch) => {
-        if (!sameVel && ch !== midiChannel) {
-          sendRawMidi([0xb0 | ch, 11, cc11]);
-          nextMap.set(ch, cc11);
-        }
-      });
-      lastHarmCc11MapRef.current = nextMap;
-      if (!sameInstrument && effectiveHarmonyChannel !== midiChannel) {
-        sendRawMidi([0xb0 | effectiveHarmonyChannel, 11, cc11]);
-        lastHarmCc11Ref.current = { ch: effectiveHarmonyChannel, val: cc11 };
-      } else {
-        lastHarmCc11Ref.current = null;
-      }
-    } else {
-      lastHarmCc11Ref.current = null;
-      lastHarmCc11MapRef.current.clear();
-    }
-  }, [
-    harmonyPct,
-    sameVel,
-    sameInstrument,
-    effectiveHarmonyChannel,
-    midiChannel,
-    selectedOutputId,
-    sendRawMidi,
-  ]);
+  }, [harmonyPct, sameVel]);
 
   const syncActiveHarmonyDisplay = useCallback(() => {
     uiDirtyRef.current.harm = true;
@@ -858,7 +822,6 @@ export default function App() {
         return [];
       }
       const harmonies = entry?.harmonies || [];
-      const harmChannels = entry?.harmChannels || [];
       const origCh = entry?.origChannel ?? settingsRef.current.midiChannel;
       const effSource = entry?.source ?? source;
       const shouldSendOrigOff = effSource === 'screen' || Boolean(entry?.sentOrig);
@@ -875,7 +838,8 @@ export default function App() {
       }
 
       const stoppedHarmoniesSet = new Set<number>();
-      harmChannels.forEach((harmCh) => {
+      [1, 2, 3].forEach((ch) => {
+        const harmCh = ch - 1; // CH1=0, CH2=1, CH3=2 -> status 0x80, 0x81, 0x82
         harmonies.forEach((h) => {
           const refKey = `${harmCh}:${h}`;
           const count = harmonyRefCountRef.current.get(refKey) ?? 0;
@@ -887,7 +851,7 @@ export default function App() {
               origEntryForH && origEntryForH.sentOrig && origEntryForH.origChannel === harmCh
             );
             if (!stillHeldOrigOnSameCh) {
-              sendRawMidi([128 + harmCh, h, 0]);
+              sendRawMidi([0x80 + harmCh, h, 0]);
             }
             if (!isHarmonyNoteActiveAnywhere(h)) {
               stoppedHarmoniesSet.add(h);
@@ -1034,33 +998,28 @@ export default function App() {
       }
 
       const synthHarmToStartSet = new Set<number>();
-      activeHarmChannels.forEach((harmCh) => {
-        const usesCc11 = harmCh !== origCh && !cfg.sameVel;
-        if (usesCc11) {
-          const cc11 = harmonyCc11Value(cfg.harmonyPct);
-          if (lastHarmCc11MapRef.current.get(harmCh) !== cc11) {
-            sendRawMidi([0xb0 | harmCh, 11, cc11]);
-            lastHarmCc11MapRef.current.set(harmCh, cc11);
-          }
-        }
+      if (playedHarmonies.length > 0) {
+        [1, 2, 3].forEach((ch) => {
+          const harmCh = ch - 1; // CH1=0, CH2=1, CH3=2 -> status 0x90, 0x91, 0x92
 
-        playedHarmonies.forEach((h) => {
-          const refKey = `${harmCh}:${h}`;
-          const prevCount = harmonyRefCountRef.current.get(refKey) ?? 0;
-          const wasActiveAnywhere = isHarmonyNoteActiveAnywhere(h);
-          harmonyRefCountRef.current.set(refKey, prevCount + 1);
-          if (prevCount === 0) {
-            harmonyOnAtRef.current.set(refKey, nowMs);
-            // Always send Note ON simultaneously to CH1 (0x90), CH2 (0x91), CH3 (0x92) with same velocity
-            sendRawMidi([0x90 | harmCh, h, clampedVel]);
-            if (!wasActiveAnywhere) {
-              synthHarmToStartSet.add(h);
+          playedHarmonies.forEach((h) => {
+            const refKey = `${harmCh}:${h}`;
+            const prevCount = harmonyRefCountRef.current.get(refKey) ?? 0;
+            const wasActiveAnywhere = isHarmonyNoteActiveAnywhere(h);
+            harmonyRefCountRef.current.set(refKey, prevCount + 1);
+            if (prevCount === 0) {
+              harmonyOnAtRef.current.set(refKey, nowMs);
+              // Always send terca Note ON to CH1 (0x90), CH2 (0x91), CH3 (0x92) with same velocity
+              sendRawMidi([0x90 + harmCh, h, clampedVel]);
+              if (!wasActiveAnywhere) {
+                synthHarmToStartSet.add(h);
+              }
+            } else if (!harmonyOnAtRef.current.has(refKey)) {
+              harmonyOnAtRef.current.set(refKey, nowMs);
             }
-          } else if (!harmonyOnAtRef.current.has(refKey)) {
-            harmonyOnAtRef.current.set(refKey, nowMs);
-          }
+          });
         });
-      });
+      }
 
       if (cfg.synthOn) {
         synthNoteOn(midi, velocity, false);
@@ -1197,10 +1156,8 @@ export default function App() {
       } else if (isNoteOff) {
         handleNoteOff(note, 'midi');
       } else if (cmd === 0xb0 && note === 64) {
-        const targetChannels = new Set<number>([0, 1, 2]);
-        if (midiThruRef.current) targetChannels.add(cfg.midiChannel);
-        targetChannels.forEach((ch) => {
-          sendRawMidi([0xb0 | ch, 64, vel]);
+        [1, 2, 3].forEach((ch) => {
+          sendRawMidi([0xb0 + (ch - 1), 64, vel]);
         });
         if (vel >= 64) {
           sustainDownRef.current = true;
@@ -1212,18 +1169,14 @@ export default function App() {
           appendLog(`CH${inCh + 1} CC 64 = ${vel}`, 'in');
         }
       } else if (cmd === 0xe0) {
-        // Always mirror Pitch Bend to CH1, CH2, CH3 (+ origCh if MIDI Thru is ON)
-        const targetChannels = new Set<number>([0, 1, 2]);
-        if (midiThruRef.current) targetChannels.add(cfg.midiChannel);
-        targetChannels.forEach((ch) => {
-          sendRawMidi([0xe0 | ch, note, vel]);
+        // Always send Pitch Bend to CH1 (0xE0), CH2 (0xE1), CH3 (0xE2)
+        [1, 2, 3].forEach((ch) => {
+          sendRawMidi([0xe0 + (ch - 1), note, vel]);
         });
       } else if (cmd === 0xb0 && (note === 1 || note === 5 || note === 65)) {
-        // Always mirror Modulation (CC 1), Portamento Time (CC 5), and Portamento ON/OFF (CC 65) to CH1, CH2, CH3
-        const targetChannels = new Set<number>([0, 1, 2]);
-        if (midiThruRef.current) targetChannels.add(cfg.midiChannel);
-        targetChannels.forEach((ch) => {
-          sendRawMidi([0xb0 | ch, note, vel]);
+        // Always send Modulation (CC 1), Portamento Time (CC 5), Portamento ON/OFF (CC 65) to CH1, CH2, CH3
+        [1, 2, 3].forEach((ch) => {
+          sendRawMidi([0xb0 + (ch - 1), note, vel]);
         });
       }
     },
@@ -1786,12 +1739,8 @@ export default function App() {
         if (entry.source === 'screen' || entry.sentOrig) {
           sendOffOnce(entry.origChannel, midi);
         }
-        entry.harmChannels.forEach((harmCh) => {
-          entry.harmonies.forEach((h) => sendOffOnce(harmCh, h));
-        });
-        // Also ensure Upper 1, 2, 3 get Note OFF for safety
-        [0, 1, 2].forEach((ch) => {
-          entry.harmonies.forEach((h) => sendOffOnce(ch, h));
+        [1, 2, 3].forEach((ch) => {
+          entry.harmonies.forEach((h) => sendOffOnce(ch - 1, h));
         });
       });
       harmonyRefCountRef.current.forEach((_, refKey) => {
@@ -1812,15 +1761,16 @@ export default function App() {
       });
 
       if (sustainDownRef.current) {
-        [0, 1, 2].forEach((ch) => sendRawMidi([0xb0 | ch, 64, 0]));
+        [1, 2, 3].forEach((ch) => sendRawMidi([0xb0 + (ch - 1), 64, 0]));
         if (settingsRef.current.midiChannel > 2) {
           sendRawMidi([0xb0 | settingsRef.current.midiChannel, 64, 0]);
         }
       }
       // Always send CC 123 (All Notes Off) and CC 120 (All Sound Off) on CH1, CH2, and CH3
-      [0, 1, 2].forEach((ch) => {
-        sendRawMidi([0xb0 | ch, 123, 0]);
-        sendRawMidi([0xb0 | ch, 120, 0]);
+      [1, 2, 3].forEach((ch) => {
+        const midiCh = ch - 1;
+        sendRawMidi([0xb0 + midiCh, 123, 0]);
+        sendRawMidi([0xb0 + midiCh, 120, 0]);
       });
       sustainDownRef.current = false;
       sustainedNotesRef.current.clear();
@@ -1897,6 +1847,9 @@ export default function App() {
     };
 
     if (webOutputs.length > 0) {
+      [1, 2, 3].forEach((ch) => {
+        sendToAllWebOutputs([0xb0 + (ch - 1), 11, 127]);
+      });
       for (let ch = 0; ch < 16; ch++) {
         sendToAllWebOutputs([0xb0 | ch, 64, 0]);
         sendToAllWebOutputs([0xb0 | ch, 120, 0]);
@@ -1920,6 +1873,9 @@ export default function App() {
       };
       runSweep();
     } else if (window.AndroidMidi) {
+      [1, 2, 3].forEach((ch) => {
+        sendRawMidi([0xb0 + (ch - 1), 11, 127]);
+      });
       if (window.AndroidMidi.sendPanic) {
         try {
           window.AndroidMidi.sendPanic();
@@ -1998,10 +1954,13 @@ export default function App() {
     };
   }, [handleNoteOff, releaseAllActiveNotes]);
 
-  // Clear active note tracking when MIDI output changes or disconnects
+  // Clear active note tracking when MIDI output changes or disconnects; restore CC 11 = 127 on CH1-CH3 on connect
   useEffect(() => {
-    lastHarmCc11MapRef.current.clear();
-    lastHarmCc11Ref.current = null;
+    if (selectedOutputId) {
+      [1, 2, 3].forEach((ch) => {
+        sendRawMidi([0xb0 + (ch - 1), 11, 127]);
+      });
+    }
     if (
       activeNoteMapRef.current.size > 0 ||
       harmonyRefCountRef.current.size > 0 ||
@@ -2010,7 +1969,7 @@ export default function App() {
     ) {
       releaseAllActiveNotes();
     }
-  }, [selectedOutputId, releaseAllActiveNotes]);
+  }, [selectedOutputId, releaseAllActiveNotes, sendRawMidi]);
 
   // Release held notes when MIDI routing/channel/preset/scale/correction/mono switches to avoid stuck tones
   useEffect(() => {

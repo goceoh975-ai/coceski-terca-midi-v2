@@ -622,6 +622,12 @@ public class MainActivity extends AppCompatActivity {
             synchronized (midiOutLock) {
                 if (activeInputPort == null) return;
                 try {
+                    for (int ch = 0; ch < 3; ch++) {
+                        txBuf3[0] = (byte) (0xB0 | ch);
+                        txBuf3[1] = 11; // Expression = 127 (restore full volume)
+                        txBuf3[2] = 127;
+                        activeInputPort.send(txBuf3, 0, 3);
+                    }
                     for (int ch = 0; ch < 16; ch++) {
                         txBuf3[0] = (byte) (0xB0 | ch);
                         txBuf3[2] = 0;
