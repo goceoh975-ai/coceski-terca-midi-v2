@@ -39,6 +39,17 @@ import {
 } from './presets';
 import { AppLang, TRANSLATIONS, loadLang, saveLang } from './utils/i18n';
 import {
+  DEMO_CLOCK_DRIFT_LIMIT_MS,
+  DEMO_SAVE_INTERVAL_MS,
+  DEMO_TOTAL_MS,
+  DemoTamperReason,
+  fetchServerTimeMs,
+  formatDemoClock,
+  loadAndReconcileDemoState,
+  loadDemoStateSync,
+  saveDemoState,
+} from './utils/demoStorage';
+import {
   BLACK_KEYS,
   DEFAULT_INTERVALS,
   DEFAULT_SCALES,
@@ -449,6 +460,7 @@ export default function App() {
   const androidSelectedOutputRef = useRef<string>('');
   const filterMidiChannelRef = useRef<boolean>(true);
   const midiThruRef = useRef<boolean>(true);
+  const demoLockedRef = useRef<boolean>(false);
   const lastHarmCc11Ref = useRef<{ ch: number; val: number } | null>(null);
   const lastHarmCc11MapRef = useRef<Map<number, number>>(new Map());
   const upperChannelsRef = useRef<[boolean, boolean, boolean]>(upperChannels);
@@ -1087,6 +1099,7 @@ export default function App() {
   const handleNoteOn = useCallback(
     (midi: number, velocity: number, source: 'midi' | 'screen') => {
       if (!Number.isFinite(midi) || midi < 0 || midi > 127) return;
+      if (demoLockedRef.current) return;
       const start = performance.now();
       const cfg = settingsRef.current;
 
@@ -2441,63 +2454,296 @@ export default function App() {
     return tone;
   };
 
-  const [demoActive, setDemoActive] = useState<boolean>(() => {
-    try {
-      const start = Number(localStorage.getItem('coceski-terca-demo-start-v1') || 0);
-      if (start && Date.now() - start < 300 * 1000) return true;
-    } catch {}
-    return false;
-  });
-  const [demoRemaining, setDemoRemaining] = useState<number>(() => {
-    try {
-      const start = Number(localStorage.getItem('coceski-terca-demo-start-v1') || 0);
-      if (start) {
-        const rem = 300 - Math.floor((Date.now() - start) / 1000);
-        return Math.max(0, rem);
-      }
-    } catch {}
-    return 300;
+  const initialDemoStateRef = useRef(loadDemoStateSync());
+  const [demoActive, setDemoActive] = useState<boolean>(false);
+  const [demoRemainingMs, setDemoRemainingMs] = useState<number>(() => {
+    const st = initialDemoStateRef.current;
+    return st.tampered ? 0 : Math.max(0, DEMO_TOTAL_MS - st.usedMs);
   });
   const [demoExpired, setDemoExpired] = useState<boolean>(() => {
-    try {
-      const start = Number(localStorage.getItem('coceski-terca-demo-start-v1') || 0);
-      if (start && Date.now() - start >= 300 * 1000) return true;
-    } catch {}
-    return false;
+    if (licensedCode) return false;
+    const st = initialDemoStateRef.current;
+    return st.tampered || st.usedMs >= DEMO_TOTAL_MS;
   });
+  const [demoTamperReason, setDemoTamperReason] = useState<DemoTamperReason | undefined>(
+    () => initialDemoStateRef.current.tamperReason
+  );
   const [showLicenseInput, setShowLicenseInput] = useState<boolean>(false);
 
-  useEffect(() => {
-    if (!demoActive) return;
-    const timer = setInterval(() => {
-      const start = Number(localStorage.getItem('coceski-terca-demo-start-v1') || 0);
-      const elapsed = Math.floor((Date.now() - start) / 1000);
-      const rem = Math.max(0, 300 - elapsed);
-      setDemoRemaining(rem);
-      if (rem <= 0) {
-        setDemoExpired(true);
+  const demoUsedMsRef = useRef<number>(initialDemoStateRef.current.usedMs);
+  const demoLastSeenRef = useRef<number>(initialDemoStateRef.current.lastSeenTimestamp);
+  const demoTamperedRef = useRef<boolean>(initialDemoStateRef.current.tampered);
+  const demoTamperReasonRef = useRef<DemoTamperReason | undefined>(
+    initialDemoStateRef.current.tamperReason
+  );
+  const demoAnchorWallRef = useRef<number>(Date.now());
+  const demoAnchorPerfRef = useRef<number>(performance.now());
+  const demoServerBaseRef = useRef<{ serverMs: number; perfMs: number } | null>(null);
+  const demoLastTickPerfRef = useRef<number | null>(null);
+  const demoLastSavePerfRef = useRef<number>(performance.now());
+  const demoHasUnsavedTickRef = useRef<boolean>(false);
+
+  const getTrustedNowMs = useCallback((): number => {
+    const sb = demoServerBaseRef.current;
+    if (sb) {
+      return sb.serverMs + Math.max(0, performance.now() - sb.perfMs);
+    }
+    return Date.now();
+  }, []);
+
+  const persistDemoProgress = useCallback(
+    (forceUpdateSeen = true) => {
+      if (licensedCode) return;
+      const trustedNow = getTrustedNowMs();
+      const nextSeen =
+        forceUpdateSeen && !demoTamperedRef.current
+          ? Math.max(demoLastSeenRef.current, trustedNow)
+          : demoLastSeenRef.current;
+      demoLastSeenRef.current = nextSeen;
+      saveDemoState({
+        usedMs: Math.max(0, Math.min(DEMO_TOTAL_MS, Math.round(demoUsedMsRef.current))),
+        lastSeenTimestamp: nextSeen,
+        tampered: demoTamperedRef.current,
+        ...(demoTamperReasonRef.current ? { tamperReason: demoTamperReasonRef.current } : {}),
+        version: 2,
+      });
+      demoLastSavePerfRef.current = performance.now();
+      demoHasUnsavedTickRef.current = false;
+    },
+    [getTrustedNowMs, licensedCode]
+  );
+
+  const lockDemoImmediately = useCallback(
+    (reason: 'expired' | 'clock' | 'hash') => {
+      // Stop all sounding notes on CH1, CH2, CH3 FIRST before locking terca
+      demoLockedRef.current = true;
+      handlePanic();
+
+      if (reason === 'expired') {
+        demoUsedMsRef.current = DEMO_TOTAL_MS;
+        demoTamperedRef.current = false;
+        demoTamperReasonRef.current = undefined;
+        setDemoRemainingMs(0);
+        setDemoTamperReason(undefined);
+        persistDemoProgress(true);
+      } else if (reason === 'clock') {
+        // Save spent time and permanently lock demo due to clock manipulation
+        demoTamperedRef.current = true;
+        demoTamperReasonRef.current = 'clock';
+        setDemoTamperReason('clock');
+        persistDemoProgress(false);
+      } else {
+        demoUsedMsRef.current = DEMO_TOTAL_MS;
+        demoTamperedRef.current = true;
+        demoTamperReasonRef.current = 'hash';
+        setDemoRemainingMs(0);
+        setDemoTamperReason('hash');
+        persistDemoProgress(false);
       }
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [demoActive]);
+
+      demoLastTickPerfRef.current = null;
+      setDemoActive(false);
+      setDemoExpired(true);
+      setShowLicenseInput(true);
+    },
+    [handlePanic, persistDemoProgress]
+  );
+
+  // Sync demoLockedRef with license / expiry state
+  useEffect(() => {
+    demoLockedRef.current = !licensedCode && (demoExpired || demoTamperedRef.current);
+  }, [licensedCode, demoExpired]);
+
+  // Reconcile localStorage + IndexedDB + online HTTP Date header on startup
+  useEffect(() => {
+    if (licensedCode) return;
+    let cancelled = false;
+
+    const verifyDemoStorage = async () => {
+      const serverMs = await fetchServerTimeMs();
+      if (cancelled) return;
+      if (serverMs !== null) {
+        demoServerBaseRef.current = { serverMs, perfMs: performance.now() };
+      }
+
+      const reconciled = await loadAndReconcileDemoState(serverMs ?? undefined);
+      if (cancelled) return;
+
+      const mergedUsed = Math.max(demoUsedMsRef.current, reconciled.usedMs);
+      const mergedSeen = Math.max(demoLastSeenRef.current, reconciled.lastSeenTimestamp);
+      demoUsedMsRef.current = Math.min(DEMO_TOTAL_MS, mergedUsed);
+      demoLastSeenRef.current = mergedSeen;
+
+      if (reconciled.tampered) {
+        lockDemoImmediately(reconciled.tamperReason ?? 'hash');
+        return;
+      }
+      if (demoUsedMsRef.current >= DEMO_TOTAL_MS) {
+        lockDemoImmediately('expired');
+        return;
+      }
+      setDemoRemainingMs(Math.max(0, DEMO_TOTAL_MS - demoUsedMsRef.current));
+    };
+
+    void verifyDemoStorage();
+    return () => {
+      cancelled = true;
+    };
+  }, [licensedCode, lockDemoImmediately]);
+
+  // Active demo timer: ticks ONLY when MIDI is connected, terca is ON, at least one Upper is active, and app is visible
+  const isMidiConnectedForDemo = Boolean(selectedInputId) || Boolean(selectedOutputId);
+  const isTercaEnabledForDemo = harmonyOn && upperChannels.some(Boolean);
 
   useEffect(() => {
-    if (demoExpired) {
-      handlePanic();
+    if (licensedCode || !demoActive || demoExpired) {
+      demoLastTickPerfRef.current = null;
+      return;
     }
-  }, [demoExpired, handlePanic]);
+
+    const timer = setInterval(() => {
+      const nowPerf = performance.now();
+
+      // 1) Detect runtime device clock jump (> 2 minutes drift vs monotonic performance.now())
+      const expectedDeviceWall =
+        demoAnchorWallRef.current + (nowPerf - demoAnchorPerfRef.current);
+      if (Math.abs(Date.now() - expectedDeviceWall) > DEMO_CLOCK_DRIFT_LIMIT_MS) {
+        lockDemoImmediately('clock');
+        return;
+      }
+
+      // 2) Detect clock rollback below highest timestamp ever seen
+      const trustedNow = getTrustedNowMs();
+      if (demoLastSeenRef.current > 0 && trustedNow + 5000 < demoLastSeenRef.current) {
+        lockDemoImmediately('clock');
+        return;
+      }
+      if (trustedNow > demoLastSeenRef.current) {
+        demoLastSeenRef.current = trustedNow;
+      }
+
+      const shouldTick =
+        isMidiConnectedForDemo &&
+        isTercaEnabledForDemo &&
+        document.visibilityState === 'visible';
+
+      if (shouldTick) {
+        if (demoLastTickPerfRef.current === null) {
+          demoLastTickPerfRef.current = nowPerf;
+        } else {
+          const delta = Math.max(0, Math.min(2000, nowPerf - demoLastTickPerfRef.current));
+          demoLastTickPerfRef.current = nowPerf;
+          demoUsedMsRef.current = Math.min(DEMO_TOTAL_MS, demoUsedMsRef.current + delta);
+          demoHasUnsavedTickRef.current = true;
+          const rem = Math.max(0, DEMO_TOTAL_MS - demoUsedMsRef.current);
+          setDemoRemainingMs(rem);
+
+          if (rem <= 0) {
+            lockDemoImmediately('expired');
+            return;
+          }
+          if (nowPerf - demoLastSavePerfRef.current >= DEMO_SAVE_INTERVAL_MS) {
+            persistDemoProgress(true);
+          }
+        }
+      } else {
+        demoLastTickPerfRef.current = null;
+        if (demoHasUnsavedTickRef.current) {
+          persistDemoProgress(true);
+        }
+      }
+    }, 500);
+
+    return () => {
+      clearInterval(timer);
+      demoLastTickPerfRef.current = null;
+      if (demoHasUnsavedTickRef.current && !licensedCode && !demoExpired) {
+        persistDemoProgress(true);
+      }
+    };
+  }, [
+    licensedCode,
+    demoActive,
+    demoExpired,
+    isMidiConnectedForDemo,
+    isTercaEnabledForDemo,
+    getTrustedNowMs,
+    lockDemoImmediately,
+    persistDemoProgress,
+  ]);
+
+  // Flush demo usage immediately on tab hide, blur, or unload; re-check clock on resume
+  useEffect(() => {
+    if (licensedCode) return;
+
+    const handlePersist = () => {
+      if (demoHasUnsavedTickRef.current && !demoTamperedRef.current) {
+        persistDemoProgress(true);
+      }
+    };
+    const handleVisibilityDemo = () => {
+      if (document.visibilityState === 'hidden') {
+        demoLastTickPerfRef.current = null;
+        handlePersist();
+      } else {
+        const trustedNow = getTrustedNowMs();
+        if (demoLastSeenRef.current > 0 && trustedNow + 5000 < demoLastSeenRef.current) {
+          lockDemoImmediately('clock');
+          return;
+        }
+        // Re-anchor monotonic drift check only after confirming clock did not move backward
+        demoAnchorWallRef.current = Date.now();
+        demoAnchorPerfRef.current = performance.now();
+        demoLastTickPerfRef.current = null;
+      }
+    };
+
+    window.addEventListener('blur', handlePersist);
+    window.addEventListener('pagehide', handlePersist);
+    window.addEventListener('beforeunload', handlePersist);
+    document.addEventListener('visibilitychange', handleVisibilityDemo);
+    return () => {
+      window.removeEventListener('blur', handlePersist);
+      window.removeEventListener('pagehide', handlePersist);
+      window.removeEventListener('beforeunload', handlePersist);
+      document.removeEventListener('visibilitychange', handleVisibilityDemo);
+    };
+  }, [licensedCode, getTrustedNowMs, lockDemoImmediately, persistDemoProgress]);
 
   const [demoNotice, setDemoNotice] = useState<string>('');
 
-  const handleStartDemo = () => {
-    try {
-      localStorage.removeItem('terca-demo-last-used');
-      localStorage.setItem('coceski-terca-demo-start-v1', String(Date.now()));
-    } catch {}
+  const handleStartDemo = async () => {
+    const syncSt = loadDemoStateSync();
+    if (syncSt.tampered) {
+      lockDemoImmediately(syncSt.tamperReason ?? 'hash');
+      return;
+    }
+    const serverMs = await fetchServerTimeMs();
+    if (serverMs !== null) {
+      demoServerBaseRef.current = { serverMs, perfMs: performance.now() };
+    }
+    const st = await loadAndReconcileDemoState(serverMs ?? undefined);
+    demoUsedMsRef.current = Math.max(demoUsedMsRef.current, st.usedMs);
+    demoLastSeenRef.current = Math.max(demoLastSeenRef.current, st.lastSeenTimestamp);
+
+    if (st.tampered) {
+      lockDemoImmediately(st.tamperReason ?? 'hash');
+      return;
+    }
+    if (demoUsedMsRef.current >= DEMO_TOTAL_MS) {
+      lockDemoImmediately('expired');
+      return;
+    }
+
+    demoAnchorWallRef.current = Date.now();
+    demoAnchorPerfRef.current = performance.now();
+    demoLastTickPerfRef.current = null;
+    demoLastSavePerfRef.current = performance.now();
+    demoLockedRef.current = false;
+    setDemoRemainingMs(Math.max(0, DEMO_TOTAL_MS - demoUsedMsRef.current));
     setDemoNotice('');
-    setDemoActive(true);
-    setDemoRemaining(300);
     setDemoExpired(false);
+    setDemoActive(true);
   };
 
   const handleActivateLicense = (e: React.FormEvent) => {
@@ -2507,10 +2753,8 @@ export default function App() {
       setLicenseError(licText.invalidCode);
       return;
     }
-    try {
-      localStorage.removeItem('coceski-terca-demo-start-v1');
-      localStorage.removeItem('terca-demo-last-used');
-    } catch {}
+    // Keep used demo record intact so the 30-min demo stays strictly one-time
+    demoLockedRef.current = false;
     setDemoActive(false);
     setDemoExpired(false);
     setLicensedCode(activated);
@@ -2527,17 +2771,26 @@ export default function App() {
     setLicensedCode(null);
     setLicenseError('');
     setLicenseDeactivatedNotice(true);
+    const st = loadDemoStateSync();
+    demoUsedMsRef.current = Math.max(demoUsedMsRef.current, st.usedMs);
+    demoLastSeenRef.current = Math.max(demoLastSeenRef.current, st.lastSeenTimestamp);
+    if (st.tampered || demoUsedMsRef.current >= DEMO_TOTAL_MS) {
+      demoTamperedRef.current = st.tampered;
+      demoTamperReasonRef.current = st.tamperReason;
+      setDemoTamperReason(st.tamperReason);
+      setDemoExpired(true);
+      setDemoActive(false);
+      demoLockedRef.current = true;
+    } else {
+      setDemoRemainingMs(Math.max(0, DEMO_TOTAL_MS - demoUsedMsRef.current));
+    }
   };
 
   if (!licensedCode && demoExpired) {
-    const handleResetDemo = () => {
-      try {
-        localStorage.removeItem('coceski-terca-demo-start-v1');
-      } catch {}
-      setDemoActive(false);
-      setDemoExpired(false);
-      setShowLicenseInput(true);
-    };
+    const expiredMessage =
+      demoTamperReason === 'clock'
+        ? 'Detektirano e menuvanje na vreme.'
+        : 'Demo e zavrseno, aktiviraj licenca za prodolzuvanje';
     return (
       <div
         data-safe-area-inset-root="true"
@@ -2551,22 +2804,33 @@ export default function App() {
       >
         <div className="w-full max-w-[600px] rounded-3xl bg-card border border-destructive p-5 sm:p-6 shadow-2xl text-center space-y-4">
           <div className="rounded-2xl border-2 border-destructive bg-destructive/25 p-5 text-destructive-soft font-black text-[18px] sm:text-[20px] leading-snug">
-            {t.demoExpired}
+            {expiredMessage}
           </div>
-          <button
-            type="button"
-            onClick={handleResetDemo}
-            className="w-full rounded-xl bg-primary hover:bg-primary-bright py-3.5 font-black text-[16px] text-foreground active:scale-[0.98]"
-          >
-            {licText.title} / {t.vnesiLicenseBtn}
-          </button>
-          <button
-            type="button"
-            onClick={handleStartDemo}
-            className="w-full rounded-xl bg-harmony hover:bg-harmony-dark py-3.5 font-black text-[16px] text-on-light active:scale-[0.98] shadow-glow"
-          >
-            {t.demoBtn}
-          </button>
+          <form onSubmit={handleActivateLicense} className="space-y-3 text-left">
+            <input
+              type="password"
+              value={licenseInput}
+              onChange={(e) => {
+                setLicenseInput(e.target.value);
+                if (licenseError) setLicenseError('');
+              }}
+              placeholder={licText.placeholder}
+              autoComplete="new-password"
+              spellCheck={false}
+              className="w-full rounded-xl bg-background border border-light/20 px-4 py-3 font-black mono text-[15px] tracking-wider text-foreground"
+            />
+            {licenseError && (
+              <p className="rounded-xl border border-destructive bg-destructive/20 px-3.5 py-2.5 text-[14px] font-black text-destructive-soft">
+                {licenseError}
+              </p>
+            )}
+            <button
+              type="submit"
+              className="w-full rounded-xl bg-primary hover:bg-primary-bright py-3.5 font-black text-[16px] text-foreground active:scale-[0.98]"
+            >
+              {licText.activateBtn}
+            </button>
+          </form>
         </div>
       </div>
     );
@@ -2652,10 +2916,12 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={handleStartDemo}
+              onClick={() => void handleStartDemo()}
               className="w-full rounded-xl bg-harmony hover:bg-harmony-dark py-3.5 font-black text-[16px] text-on-light active:scale-[0.98] shadow-glow"
             >
-              {t.demoBtn}
+              {demoRemainingMs < DEMO_TOTAL_MS
+                ? `Demo uste ${formatDemoClock(demoRemainingMs)}`
+                : t.demoBtn}
             </button>
           </div>
 
@@ -2716,9 +2982,9 @@ export default function App() {
       }}
       className="overflow-x-clip"
     >
-      {demoActive && (
+      {!licensedCode && demoActive && (
         <div className="bg-harmony/20 border-b border-harmony/40 px-3 py-2 text-center text-[14px] font-black text-harmony-soft flex items-center justify-center gap-2">
-          <span>⏱️ {t.demoTimer} {Math.floor(demoRemaining / 60)}:{String(demoRemaining % 60).padStart(2, '0')}</span>
+          <span>Demo uste {formatDemoClock(demoRemainingMs)}</span>
         </div>
       )}
       <div className="mx-auto max-w-[1050px] px-3 sm:px-4 pb-4">
@@ -3386,7 +3652,7 @@ export default function App() {
                       : 'bg-secondary text-foreground/50 border-light/10 hover:text-foreground/75'
                   }`}
                 >
-                  Upper {idx + 1}
+                  Upper {idx + 1} CH{idx + 1}
                 </button>
               );
             })}
