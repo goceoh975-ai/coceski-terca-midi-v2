@@ -106,6 +106,7 @@ interface SynthContextState {
 
 interface ActiveNoteEntry {
   midi: number;
+  gen: number;
   harmonies: number[];
   harmChannels: number[];
   origChannel: number;
@@ -439,6 +440,9 @@ export default function App() {
   const activeNoteMapRef = useRef<Map<string, ActiveNoteEntry>>(new Map());
   const harmonyRefCountRef = useRef<Map<string, number>>(new Map());
   const harmonyOnAtRef = useRef<Map<string, number>>(new Map());
+  const noteGenerationRef = useRef<number>(0);
+  const lastInputActivityAtRef = useRef<number>(Date.now());
+  const idleSinceRef = useRef<number | null>(null);
   const screenPointerNotesRef = useRef<Map<number, { midi: number; ch: number }>>(new Map());
   const midiRxQueueRef = useRef<[number, number, number][]>([]);
   const midiRxDrainingRef = useRef<boolean>(false);
@@ -877,14 +881,18 @@ export default function App() {
   }, []);
 
   const releaseNoteVoices = useCallback(
-    (midi: number, source: 'midi' | 'screen', channel?: number) => {
+    (midi: number, source: 'midi' | 'screen', channel?: number, expectedGen?: number) => {
       const ch = Math.max(0, Math.min(15, channel ?? settingsRef.current.midiChannel));
       const noteKey = `${ch}:${midi}`;
-      sustainedNotesRef.current.delete(noteKey);
       const entry = activeNoteMapRef.current.get(noteKey);
-      if (!entry && source === 'midi') {
+      if (expectedGen !== undefined && entry && entry.gen !== expectedGen) {
         return [];
       }
+      if (!entry && source === 'midi') {
+        sustainedNotesRef.current.delete(noteKey);
+        return [];
+      }
+      sustainedNotesRef.current.delete(noteKey);
       const harmonies = entry?.harmonies || [];
       const harmChannels = entry?.harmChannels || [];
       const origCh = entry?.origChannel ?? ch;
@@ -896,7 +904,7 @@ export default function App() {
 
       if (shouldSendOrigOff) {
         const stillUsedByHarmOnSameCh =
-          (harmonyRefCountRef.current.get(`${origCh}:${midi}`) ?? 0) > 0;
+          Math.max(0, harmonyRefCountRef.current.get(`${origCh}:${midi}`) ?? 0) > 0;
         if (!stillUsedByHarmOnSameCh) {
           sendRawMidi([0x80 + origCh, midi, 0]);
         }
@@ -906,8 +914,9 @@ export default function App() {
       harmChannels.forEach((harmCh) => {
         harmonies.forEach((h) => {
           const refKey = `${harmCh}:${h}`;
-          const count = harmonyRefCountRef.current.get(refKey) ?? 0;
-          if (count <= 1) {
+          const rawCount = harmonyRefCountRef.current.get(refKey) ?? 0;
+          const nextCount = Math.max(0, rawCount - 1);
+          if (nextCount === 0) {
             harmonyRefCountRef.current.delete(refKey);
             harmonyOnAtRef.current.delete(refKey);
             const origEntryForH = activeNoteMapRef.current.get(`${harmCh}:${h}`);
@@ -920,7 +929,7 @@ export default function App() {
               synthNoteOff(h, true);
             }
           } else {
-            harmonyRefCountRef.current.set(refKey, count - 1);
+            harmonyRefCountRef.current.set(refKey, nextCount);
           }
         });
       });
@@ -1025,10 +1034,15 @@ export default function App() {
         return;
       }
 
-      // Re-pressing the same note on the same channel before Note OFF: turn off old terca FIRST
-      if (sustainedNotesRef.current.has(noteKey) || activeNoteMapRef.current.has(noteKey)) {
+      const nowMs = Date.now();
+      lastInputActivityAtRef.current = nowMs;
+      idleSinceRef.current = null;
+
+      // Re-pressing the same note on the same channel before Note OFF: turn off old generation FIRST
+      const prevEntry = activeNoteMapRef.current.get(noteKey);
+      if (sustainedNotesRef.current.has(noteKey) || prevEntry) {
         sustainedNotesRef.current.delete(noteKey);
-        releaseNoteVoices(midi, source, origCh);
+        releaseNoteVoices(midi, source, origCh, prevEntry?.gen);
       }
 
       const maxLimit =
@@ -1042,12 +1056,22 @@ export default function App() {
           if (maxLimit === 1) {
             // Mono mode (per channel): FIRST turn off previous terca on this channel, THEN turn on new
             for (let i = 0; i < sameChEntries.length; i++) {
-              releaseNoteVoices(sameChEntries[i].midi, sameChEntries[i].source, origCh);
+              releaseNoteVoices(
+                sameChEntries[i].midi,
+                sameChEntries[i].source,
+                origCh,
+                sameChEntries[i].gen
+              );
             }
           } else if (notePriorityRef.current === 'last') {
             const needToEvict = sameChEntries.length - maxLimit + 1;
             for (let i = 0; i < needToEvict && i < sameChEntries.length; i++) {
-              releaseNoteVoices(sameChEntries[i].midi, sameChEntries[i].source, origCh);
+              releaseNoteVoices(
+                sameChEntries[i].midi,
+                sameChEntries[i].source,
+                origCh,
+                sameChEntries[i].gen
+              );
             }
           } else {
             return;
@@ -1060,15 +1084,16 @@ export default function App() {
       const shouldSendTerca = cfg.harmonyPct > 0 && Boolean(outputChannelsRef.current[origCh]);
       const playedHarmonies = shouldSendTerca ? rawHarmonies : [];
       const activeHarmChannels = playedHarmonies.length > 0 ? [origCh] : [];
-      const nowMs = Date.now();
       const clampedVel = Math.max(1, Math.min(127, velocity));
       const lizgac = Math.max(0, Math.min(100, cfg.harmonyPct));
       const tercaVelocity = cfg.sameVel
         ? clampedVel
         : Math.max(1, Math.min(127, Math.round(clampedVel * Math.pow(lizgac / 100, 1.4))));
+      const gen = ++noteGenerationRef.current;
 
       activeNoteMapRef.current.set(noteKey, {
         midi,
+        gen,
         harmonies: playedHarmonies,
         harmChannels: activeHarmChannels,
         origChannel: origCh,
@@ -1091,17 +1116,17 @@ export default function App() {
         // Send terca strictly on the matching output channel (CH1->CH1, CH2->CH2, CH3->CH3, ... CH16->CH16)
         playedHarmonies.forEach((h) => {
           const refKey = `${origCh}:${h}`;
-          const prevCount = harmonyRefCountRef.current.get(refKey) ?? 0;
+          const prevCount = Math.max(0, harmonyRefCountRef.current.get(refKey) ?? 0);
           const wasActiveAnywhere = isHarmonyNoteActiveAnywhere(h);
           harmonyRefCountRef.current.set(refKey, prevCount + 1);
-          if (prevCount === 0) {
-            harmonyOnAtRef.current.set(refKey, nowMs);
-            sendRawMidi([0x90 + origCh, h, tercaVelocity]);
-            if (!wasActiveAnywhere) {
-              synthHarmToStartSet.add(h);
-            }
-          } else if (!harmonyOnAtRef.current.has(refKey)) {
-            harmonyOnAtRef.current.set(refKey, nowMs);
+          harmonyOnAtRef.current.set(refKey, nowMs);
+          if (prevCount > 0) {
+            // Retriggering the same terca on the same channel: ALWAYS send Note OFF BEFORE Note ON
+            sendRawMidi([0x80 + origCh, h, 0]);
+          }
+          sendRawMidi([0x90 + origCh, h, tercaVelocity]);
+          if (!wasActiveAnywhere) {
+            synthHarmToStartSet.add(h);
           }
         });
       }
@@ -1160,8 +1185,10 @@ export default function App() {
         }
       }
 
-      const hadEntry = activeNoteMapRef.current.has(noteKey);
-      const stoppedHarmonies = releaseNoteVoices(midi, source, ch);
+      lastInputActivityAtRef.current = Date.now();
+      const existingEntry = activeNoteMapRef.current.get(noteKey);
+      const hadEntry = Boolean(existingEntry);
+      const stoppedHarmonies = releaseNoteVoices(midi, source, ch, existingEntry?.gen);
 
       // Extra safety net: if no keys are held on any channel, force-silence any orphaned harmonies/voices
       if (activeNoteMapRef.current.size === 0) {
@@ -1246,11 +1273,13 @@ export default function App() {
       } else if (isNoteOff) {
         handleNoteOff(note, 'midi', inCh);
       } else if (cmd === 0xb0 && note === 64) {
+        lastInputActivityAtRef.current = Date.now();
         if (outputChannelsRef.current[inCh]) {
           sendRawMidi([0xb0 + inCh, 64, vel]);
         }
         if (vel >= 64) {
           sustainDownByChRef.current.add(inCh);
+          idleSinceRef.current = null;
         } else {
           sustainDownByChRef.current.delete(inCh);
           releaseHeldHarmoniesOnSustainUp(inCh);
@@ -1318,9 +1347,7 @@ export default function App() {
   const enqueueMidiBatch = useCallback(
     (batch: [number, number, number][]) => {
       if (!Array.isArray(batch) || batch.length === 0) return;
-      let latestPbStatus = -1;
-      let latestPbD1 = 0;
-      let latestPbD2 = 0;
+      // Strict FIFO order: enqueue and process every MIDI message in exact arrival sequence
       for (let i = 0; i < batch.length; i++) {
         const msg = batch[i];
         if (!Array.isArray(msg) || msg.length < 2) continue;
@@ -1329,15 +1356,10 @@ export default function App() {
         const note = (msg[1] ?? 0) & 0x7f;
         const vel = (msg[2] ?? 0) & 0x7f;
         const cmd = status & 0xf0;
-        if (cmd === 0xe0) {
-          latestPbStatus = status;
-          latestPbD1 = note;
-          latestPbD2 = vel;
-          continue;
-        }
         const keep =
           cmd === 0x90 ||
           cmd === 0x80 ||
+          cmd === 0xe0 ||
           (cmd === 0xb0 && (note === 64 || note === 1 || note === 5 || note === 65));
         if (!keep) continue;
         const isUrgent =
@@ -1347,21 +1369,64 @@ export default function App() {
         }
         midiRxQueueRef.current.push([status, note, vel]);
       }
-      if (latestPbStatus >= 0) {
-        midiRxQueueRef.current.push([latestPbStatus, latestPbD1, latestPbD2]);
-      }
       drainMidiQueue();
     },
     [drainMidiQueue]
   );
 
-  // Watchdog: reconcile ref-counts, release stuck harmony/original notes, and kill orphaned synth voices
+  // Watchdog (every 300ms): clear lingering stuck terca notes after 500ms with no input note & no sustain pedal,
+  // safely reconcile refCounts (never < 0, never stuck at 1), and clean expired notes/synth voices.
   useEffect(() => {
     const timer = setInterval(() => {
       const now = Date.now();
       let changed = false;
 
-      // 1) Reconcile harmonyRefCountRef against activeNoteMapRef so counts can never drift or leak
+      const noActiveInput = activeNoteMapRef.current.size === 0;
+      const noSustainPedal = sustainDownByChRef.current.size === 0;
+      if (noActiveInput && noSustainPedal) {
+        if (idleSinceRef.current === null) {
+          idleSinceRef.current = now;
+        }
+        const idleForMs = now - idleSinceRef.current;
+        const quietForMs = now - lastInputActivityAtRef.current;
+        const hasLingeringTerca =
+          harmonyRefCountRef.current.size > 0 ||
+          harmonyOnAtRef.current.size > 0 ||
+          sentNotesRef.current.size > 0;
+
+        if (hasLingeringTerca && idleForMs >= 500 && quietForMs >= 500) {
+          changed = true;
+          const offSet = new Set<string>();
+          harmonyRefCountRef.current.forEach((_, refKey) => offSet.add(refKey));
+          harmonyOnAtRef.current.forEach((_, refKey) => offSet.add(refKey));
+          sentNotesRef.current.forEach((key) => offSet.add(key));
+
+          offSet.forEach((key) => {
+            const [chStr, noteStr] = key.split(':');
+            const ch = Number(chStr);
+            const note = Number(noteStr);
+            if (Number.isFinite(ch) && Number.isFinite(note)) {
+              sendRawMidi([0x80 + (ch & 0x0f), note & 0x7f, 0]);
+              synthNoteOff(note, true);
+            }
+          });
+          harmonyRefCountRef.current.clear();
+          harmonyOnAtRef.current.clear();
+          sentNotesRef.current.clear();
+          sustainedNotesRef.current.clear();
+
+          const s = synthRef.current;
+          if (s && s.voices.size > 0) {
+            s.voices.forEach((v) => stopAndDisconnectVoice(v));
+            s.voices.clear();
+          }
+          appendLog('Watchdog OFF (500ms idle) — cleared stuck notes', 'sys');
+        }
+      } else {
+        idleSinceRef.current = null;
+      }
+
+      // 1) Safely reconcile harmonyRefCountRef against activeNoteMapRef so counts can never go < 0 or leak
       const expectedRefCounts = new Map<string, number>();
       activeNoteMapRef.current.forEach((entry) => {
         entry.harmChannels.forEach((harmCh) => {
@@ -1372,35 +1437,54 @@ export default function App() {
         });
       });
 
-      const driftedKeys: string[] = [];
-      harmonyRefCountRef.current.forEach((_, refKey) => {
-        if (!expectedRefCounts.has(refKey)) {
-          driftedKeys.push(refKey);
-        }
-      });
-      if (driftedKeys.length > 0) {
-        changed = true;
-        driftedKeys.forEach((refKey) => {
-          const [chStr, noteStr] = refKey.split(':');
-          const harmCh = Number(chStr);
-          const h = Number(noteStr);
+      // Remove any non-positive refCounts immediately
+      harmonyRefCountRef.current.forEach((count, refKey) => {
+        if (!Number.isFinite(count) || count <= 0) {
           harmonyRefCountRef.current.delete(refKey);
           harmonyOnAtRef.current.delete(refKey);
-          if (Number.isFinite(harmCh) && Number.isFinite(h)) {
-            sendRawMidi([128 + harmCh, h, 0]);
-            if (!isHarmonyNoteActiveAnywhere(h)) {
-              synthNoteOff(h, true);
-            }
-          }
-        });
-      }
-      expectedRefCounts.forEach((expectedCount, refKey) => {
-        if (harmonyRefCountRef.current.get(refKey) !== expectedCount) {
-          harmonyRefCountRef.current.set(refKey, expectedCount);
         }
       });
 
-      // 2) Auto-release harmony notes held past timeout
+      // Only force-release orphaned refCounts when either holding notes or idle >= 500ms
+      const allowOrphanCleanup =
+        !noActiveInput ||
+        (idleSinceRef.current !== null &&
+          now - idleSinceRef.current >= 500 &&
+          now - lastInputActivityAtRef.current >= 500);
+      if (allowOrphanCleanup) {
+        const driftedKeys: string[] = [];
+        harmonyRefCountRef.current.forEach((_, refKey) => {
+          if (!expectedRefCounts.has(refKey)) {
+            driftedKeys.push(refKey);
+          }
+        });
+        if (driftedKeys.length > 0) {
+          changed = true;
+          driftedKeys.forEach((refKey) => {
+            const [chStr, noteStr] = refKey.split(':');
+            const harmCh = Number(chStr);
+            const h = Number(noteStr);
+            harmonyRefCountRef.current.delete(refKey);
+            harmonyOnAtRef.current.delete(refKey);
+            if (Number.isFinite(harmCh) && Number.isFinite(h)) {
+              sendRawMidi([0x80 + (harmCh & 0x0f), h & 0x7f, 0]);
+              if (!isHarmonyNoteActiveAnywhere(h)) {
+                synthNoteOff(h, true);
+              }
+            }
+          });
+        }
+        expectedRefCounts.forEach((expectedCount, refKey) => {
+          const safeCount = Math.max(0, expectedCount);
+          if (safeCount === 0) {
+            harmonyRefCountRef.current.delete(refKey);
+          } else if (harmonyRefCountRef.current.get(refKey) !== safeCount) {
+            harmonyRefCountRef.current.set(refKey, safeCount);
+          }
+        });
+      }
+
+      // 2) Auto-release harmony notes held past safety timeout
       const expiredHarmonies: { refKey: string; harmCh: number; h: number }[] = [];
       harmonyOnAtRef.current.forEach((startedAt, refKey) => {
         if (now - startedAt > STUCK_HARMONY_TIMEOUT_MS) {
@@ -1420,14 +1504,14 @@ export default function App() {
         expiredHarmonies.forEach(({ refKey, harmCh, h }) => {
           harmonyOnAtRef.current.delete(refKey);
           harmonyRefCountRef.current.delete(refKey);
-          sendRawMidi([128 + harmCh, h, 0]);
+          sendRawMidi([0x80 + (harmCh & 0x0f), h & 0x7f, 0]);
           if (!isHarmonyNoteActiveAnywhere(h)) {
             synthNoteOff(h, true);
           }
           activeNoteMapRef.current.forEach((entry) => {
             if (entry.harmChannels.includes(harmCh) && entry.harmonies.includes(h)) {
-              const anyStillOn = entry.harmChannels.some((ch) =>
-                (harmonyRefCountRef.current.get(`${ch}:${h}`) ?? 0) > 0
+              const anyStillOn = entry.harmChannels.some(
+                (ch) => Math.max(0, harmonyRefCountRef.current.get(`${ch}:${h}`) ?? 0) > 0
               );
               if (!anyStillOn) {
                 entry.harmonies = entry.harmonies.filter((n) => n !== h);
@@ -1438,18 +1522,23 @@ export default function App() {
         });
       }
 
-      // 3) Auto-release original notes held past timeout
-      const expiredOrig: { midi: number; source: 'midi' | 'screen'; ch: number }[] = [];
+      // 3) Auto-release original notes held past safety timeout
+      const expiredOrig: { midi: number; source: 'midi' | 'screen'; ch: number; gen: number }[] = [];
       activeNoteMapRef.current.forEach((entry) => {
         if (now - entry.startedAt > STUCK_NOTE_TIMEOUT_MS) {
-          expiredOrig.push({ midi: entry.midi, source: entry.source, ch: entry.origChannel });
+          expiredOrig.push({
+            midi: entry.midi,
+            source: entry.source,
+            ch: entry.origChannel,
+            gen: entry.gen,
+          });
         }
       });
 
       if (expiredOrig.length > 0) {
         changed = true;
-        expiredOrig.forEach(({ midi, source, ch }) => {
-          releaseNoteVoices(midi, source, ch);
+        expiredOrig.forEach(({ midi, source, ch, gen }) => {
+          releaseNoteVoices(midi, source, ch, gen);
           appendLog(`Watchdog note OFF CH${ch + 1} ${formatMidiNote(midi)}`, 'sys');
         });
       }
@@ -1495,7 +1584,7 @@ export default function App() {
         syncActiveHarmonyDisplay();
         scheduleUiFlush();
       }
-    }, 250);
+    }, 300);
 
     return () => clearInterval(timer);
   }, [
