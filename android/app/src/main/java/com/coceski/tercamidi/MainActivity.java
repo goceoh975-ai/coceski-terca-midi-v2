@@ -52,6 +52,7 @@ public class MainActivity extends AppCompatActivity {
     private MidiInputPort activeInputPort = null;
     private volatile int selectedInputId = -1;
     private volatile int selectedOutputId = -1;
+    private volatile int activeOutChannelsMask = 0;
     private volatile boolean activityDestroyed = false;
     private final ConcurrentLinkedQueue<int[]> incomingMidiQueue = new ConcurrentLinkedQueue<>();
     private final AtomicInteger incomingQueueSize = new AtomicInteger(0);
@@ -571,6 +572,9 @@ public class MainActivity extends AppCompatActivity {
                 try {
                     int s = status & 0xFF;
                     int cmd = s & 0xF0;
+                    if (cmd == 0x90 && (d2 & 0x7F) > 0) {
+                        activeOutChannelsMask |= (1 << (s & 0x0F));
+                    }
                     if (cmd == 0xC0 || cmd == 0xD0) {
                         txBuf2[0] = (byte) s;
                         txBuf2[1] = (byte) (d1 & 0x7F);
@@ -586,15 +590,44 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
+        private void sendPanicNoteOffChunk(int mask, int startNote) {
+            if (activityDestroyed || startNote >= 128) return;
+            synchronized (midiOutLock) {
+                if (activeInputPort == null) return;
+                int endNote = Math.min(128, startNote + 16);
+                try {
+                    txBuf3[2] = 0;
+                    for (int n = startNote; n < endNote; n++) {
+                        txBuf3[1] = (byte) n;
+                        for (int ch = 0; ch < 16; ch++) {
+                            if ((mask & (1 << ch)) != 0) {
+                                txBuf3[0] = (byte) (0x80 | ch);
+                                activeInputPort.send(txBuf3, 0, 3);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    return;
+                }
+            }
+            if (startNote + 16 < 128) {
+                final int nextNote = startNote + 16;
+                mainHandler.postDelayed(() -> sendPanicNoteOffChunk(mask, nextNote), 2);
+            }
+        }
+
         @JavascriptInterface
         public void sendPanic() {
+            final int mask = activeOutChannelsMask | 0b111;
             synchronized (midiOutLock) {
                 if (activeInputPort == null) return;
                 try {
                     for (int ch = 0; ch < 16; ch++) {
-                        int ccStatus = 0xB0 | ch;
-                        txBuf3[0] = (byte) ccStatus;
+                        txBuf3[0] = (byte) (0xB0 | ch);
                         txBuf3[2] = 0;
+
+                        txBuf3[1] = 64; // Sustain Off
+                        activeInputPort.send(txBuf3, 0, 3);
 
                         txBuf3[1] = 120; // All Sound Off
                         activeInputPort.send(txBuf3, 0, 3);
@@ -602,12 +635,15 @@ public class MainActivity extends AppCompatActivity {
                         txBuf3[1] = 123; // All Notes Off
                         activeInputPort.send(txBuf3, 0, 3);
 
-                        txBuf3[1] = 64; // Sustain Off
+                        txBuf3[0] = (byte) (0xE0 | ch); // Pitch Bend Center
+                        txBuf3[1] = 0;
+                        txBuf3[2] = 64;
                         activeInputPort.send(txBuf3, 0, 3);
                     }
                 } catch (Throwable ignored) {
                 }
             }
+            mainHandler.postDelayed(() -> sendPanicNoteOffChunk(mask, 0), 2);
         }
     }
 

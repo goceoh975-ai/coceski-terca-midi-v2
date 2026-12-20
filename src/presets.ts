@@ -46,7 +46,7 @@ export const BUILTIN_PRESETS: readonly BuiltInPreset[] = [
       'F#': 3,
       G: 3,
       'G#': 4,
-      A: 4,
+      A: 3,
       'A#': 3,
       H: 3,
     },
@@ -167,6 +167,17 @@ export function loadBuiltinOverrides(): Record<string, BuiltinPresetOverride> {
         clean[k] = { label: item.label.trim(), intervals: item.intervals };
       }
     });
+    const harmonskaA3Key = 'coceski-terca-harmonska-a3-v1';
+    if (localStorage.getItem(harmonskaA3Key) !== '1') {
+      const hm = clean['builtin-harmonska'];
+      if (hm && hm.intervals[9] === 4) {
+        const nextIntervals = [...hm.intervals];
+        nextIntervals[9] = 3;
+        clean['builtin-harmonska'] = { label: hm.label, intervals: nextIntervals };
+        localStorage.setItem(BUILTIN_OVERRIDES_KEY, JSON.stringify(clean));
+      }
+      localStorage.setItem(harmonskaA3Key, '1');
+    }
     return clean;
   } catch {
     return {};
