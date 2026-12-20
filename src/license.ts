@@ -34,7 +34,7 @@ export const VALID_LICENSES: readonly string[] = [
 ];
 
 export const LICENSE_WARNINGS: Record<AppLang, string> = {
-  mk: '⚠️ VAŽNO: Eden kod e samo za EDED ured! Ako go spodelis kodot so drug, kodot ke bide blokiran i ke moras da kupis nov. Licencata e licna - samo za tebe.',
+  mk: '⚠️ VAŽNO: Eden kod e samo za EDEN ured! Ako go spodelis kodot so drug, kodot ke bide blokiran i ke moras da kupis nov. Licencata e licna - samo za tebe.',
   sr: '⚠️ VAŽNO: Jedan kod je samo za JEDAN uređaj! Ako podeliš kod sa drugim, kod će biti blokiran i moraćeš da kupiš novi. Licenca je lična - samo za tebe.',
   en: '⚠️ IMPORTANT: One code is for ONE device only! If you share your code with someone else, the code will be blocked and you will need to buy a new one. License is personal - only for you.',
 };
