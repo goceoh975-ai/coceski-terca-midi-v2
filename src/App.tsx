@@ -187,7 +187,7 @@ const getWhiteKeyCountBefore = (keyName: string): number => {
 const harmonyGainCurve = (pct: number): number => {
   if (pct <= 0) return 0;
   const t = Math.max(0, Math.min(1, pct / 100));
-  return Math.pow(t, 1.35);
+  return Math.pow(t, 1.4);
 };
 
 const DEFAULT_CH_123: boolean[] = Array.from({ length: 16 }, (_, i) => i < 3);
@@ -1062,9 +1062,10 @@ export default function App() {
       const activeHarmChannels = playedHarmonies.length > 0 ? [origCh] : [];
       const nowMs = Date.now();
       const clampedVel = Math.max(1, Math.min(127, velocity));
-      const harmVel = cfg.sameVel
+      const lizgac = Math.max(0, Math.min(100, cfg.harmonyPct));
+      const tercaVelocity = cfg.sameVel
         ? clampedVel
-        : Math.max(1, Math.min(127, Math.round(clampedVel * harmonyGainCurve(cfg.harmonyPct))));
+        : Math.max(1, Math.min(127, Math.round(clampedVel * Math.pow(lizgac / 100, 1.4))));
 
       activeNoteMapRef.current.set(noteKey, {
         midi,
@@ -1095,7 +1096,7 @@ export default function App() {
           harmonyRefCountRef.current.set(refKey, prevCount + 1);
           if (prevCount === 0) {
             harmonyOnAtRef.current.set(refKey, nowMs);
-            sendRawMidi([0x90 + origCh, h, harmVel]);
+            sendRawMidi([0x90 + origCh, h, tercaVelocity]);
             if (!wasActiveAnywhere) {
               synthHarmToStartSet.add(h);
             }
@@ -1128,7 +1129,7 @@ export default function App() {
           appendLog(
             `OUT CH${origCh + 1}: ${playedHarmonies
               .map((h) => formatMidiNote(h))
-              .join(', ')} • vel=${harmVel} • ${elapsed} ms`,
+              .join(', ')} • vel=${tercaVelocity} • ${elapsed} ms`,
             'out'
           );
         }
@@ -1938,6 +1939,7 @@ export default function App() {
     if (webOutputs.length > 0) {
       [1, 2, 3].forEach((ch) => {
         sendToAllWebOutputs([0xb0 + (ch - 1), 11, 127]);
+        sendToAllWebOutputs([0xb0 + (ch - 1), 7, 127]);
       });
       for (let ch = 0; ch < 16; ch++) {
         sendToAllWebOutputs([0xb0 | ch, 64, 0]);
@@ -1964,6 +1966,7 @@ export default function App() {
     } else if (window.AndroidMidi) {
       [1, 2, 3].forEach((ch) => {
         sendRawMidi([0xb0 + (ch - 1), 11, 127]);
+        sendRawMidi([0xb0 + (ch - 1), 7, 127]);
       });
       if (window.AndroidMidi.sendPanic) {
         try {
@@ -2043,11 +2046,12 @@ export default function App() {
     };
   }, [handleNoteOff, releaseAllActiveNotes]);
 
-  // Clear active note tracking when MIDI output changes or disconnects; restore CC 11 = 127 on CH1-CH3 on connect
+  // Clear active note tracking when MIDI output changes or disconnects; restore CC 11 = 127 and CC 7 = 127 on CH1-CH3 on connect
   useEffect(() => {
     if (selectedOutputId) {
       [1, 2, 3].forEach((ch) => {
         sendRawMidi([0xb0 + (ch - 1), 11, 127]);
+        sendRawMidi([0xb0 + (ch - 1), 7, 127]);
       });
     }
     if (

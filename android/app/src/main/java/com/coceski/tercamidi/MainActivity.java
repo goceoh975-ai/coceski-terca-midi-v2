@@ -624,8 +624,12 @@ public class MainActivity extends AppCompatActivity {
                 try {
                     for (int ch = 0; ch < 3; ch++) {
                         txBuf3[0] = (byte) (0xB0 | ch);
-                        txBuf3[1] = 11; // Expression = 127 (restore full volume)
                         txBuf3[2] = 127;
+
+                        txBuf3[1] = 11; // Expression = 127 (restore full volume)
+                        activeInputPort.send(txBuf3, 0, 3);
+
+                        txBuf3[1] = 7; // Channel Volume = 127 (restore full volume)
                         activeInputPort.send(txBuf3, 0, 3);
                     }
                     for (int ch = 0; ch < 16; ch++) {
