@@ -40,14 +40,19 @@ import {
 import { AppLang, TRANSLATIONS, loadLang, saveLang } from './utils/i18n';
 import {
   DEMO_CLOCK_DRIFT_LIMIT_MS,
+  DEMO_CODE_MAX_ATTEMPTS,
   DEMO_SAVE_INTERVAL_MS,
   DEMO_TOTAL_MS,
   DemoTamperReason,
   fetchServerTimeMs,
   formatDemoClock,
+  getDemoCodeLockState,
+  hasSavedDemoCode,
   loadAndReconcileDemoState,
   loadDemoStateSync,
+  recordDemoCodeFailure,
   saveDemoState,
+  verifyAndSaveDemoCode,
 } from './utils/demoStorage';
 import {
   BLACK_KEYS,
@@ -1057,6 +1062,9 @@ export default function App() {
       const activeHarmChannels = playedHarmonies.length > 0 ? [origCh] : [];
       const nowMs = Date.now();
       const clampedVel = Math.max(1, Math.min(127, velocity));
+      const harmVel = cfg.sameVel
+        ? clampedVel
+        : Math.max(1, Math.min(127, Math.round(clampedVel * harmonyGainCurve(cfg.harmonyPct))));
 
       activeNoteMapRef.current.set(noteKey, {
         midi,
@@ -1087,7 +1095,7 @@ export default function App() {
           harmonyRefCountRef.current.set(refKey, prevCount + 1);
           if (prevCount === 0) {
             harmonyOnAtRef.current.set(refKey, nowMs);
-            sendRawMidi([0x90 + origCh, h, clampedVel]);
+            sendRawMidi([0x90 + origCh, h, harmVel]);
             if (!wasActiveAnywhere) {
               synthHarmToStartSet.add(h);
             }
@@ -2362,7 +2370,22 @@ export default function App() {
   };
 
   const initialDemoStateRef = useRef(loadDemoStateSync());
-  const [demoActive, setDemoActive] = useState<boolean>(false);
+  const [demoCodeVerified, setDemoCodeVerified] = useState<boolean>(() => hasSavedDemoCode());
+  const [demoCodeInput, setDemoCodeInput] = useState<string>('');
+  const [demoCodeError, setDemoCodeError] = useState<string>('');
+  const [demoCodeChecking, setDemoCodeChecking] = useState<boolean>(false);
+  const [demoLockUntilMs, setDemoLockUntilMs] = useState<number>(
+    () => getDemoCodeLockState().lockUntilMs
+  );
+  const [demoLockRemainingSec, setDemoLockRemainingSec] = useState<number>(() => {
+    const until = getDemoCodeLockState().lockUntilMs;
+    return until > Date.now() ? Math.ceil((until - Date.now()) / 1000) : 0;
+  });
+  const [demoActive, setDemoActive] = useState<boolean>(() => {
+    if (licensedCode) return false;
+    const st = initialDemoStateRef.current;
+    return hasSavedDemoCode() && !st.tampered && st.usedMs < DEMO_TOTAL_MS;
+  });
   const [demoRemainingMs, setDemoRemainingMs] = useState<number>(() => {
     const st = initialDemoStateRef.current;
     return st.tampered ? 0 : Math.max(0, DEMO_TOTAL_MS - st.usedMs);
@@ -2653,6 +2676,70 @@ export default function App() {
     setDemoActive(true);
   };
 
+  useEffect(() => {
+    if (licensedCode || demoLockUntilMs <= Date.now()) {
+      setDemoLockRemainingSec(0);
+      return;
+    }
+    const update = () => {
+      const remMs = demoLockUntilMs - Date.now();
+      if (remMs <= 0) {
+        setDemoLockRemainingSec(0);
+        setDemoLockUntilMs(0);
+        setDemoCodeError('');
+      } else {
+        setDemoLockRemainingSec(Math.ceil(remMs / 1000));
+      }
+    };
+    update();
+    const timer = setInterval(update, 500);
+    return () => clearInterval(timer);
+  }, [demoLockUntilMs, licensedCode]);
+
+  const handleSubmitDemoCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (demoCodeChecking) return;
+
+    const currentLock = getDemoCodeLockState();
+    if (currentLock.lockUntilMs > Date.now()) {
+      setDemoLockUntilMs(currentLock.lockUntilMs);
+      setDemoLockRemainingSec(Math.ceil((currentLock.lockUntilMs - Date.now()) / 1000));
+      return;
+    }
+
+    if (!demoCodeInput.trim()) {
+      setDemoCodeError('Vnesi DEMO kod za 30 minuti test');
+      return;
+    }
+
+    setDemoCodeChecking(true);
+    try {
+      const ok = await verifyAndSaveDemoCode(demoCodeInput);
+      if (!ok) {
+        const res = recordDemoCodeFailure();
+        if (res.lockedNow) {
+          setDemoLockUntilMs(res.lockUntilMs);
+          setDemoLockRemainingSec(Math.ceil((res.lockUntilMs - Date.now()) / 1000));
+          setDemoCodeError('');
+        } else {
+          setDemoCodeError(
+            `Pogresen DEMO kod (${res.attempts}/${DEMO_CODE_MAX_ATTEMPTS}). Obidi se povtorno.`
+          );
+        }
+        return;
+      }
+
+      setDemoCodeError('');
+      setDemoCodeInput('');
+      setDemoLockUntilMs(0);
+      setDemoLockRemainingSec(0);
+      setDemoCodeVerified(true);
+      await handleStartDemo();
+    } finally {
+      setDemoCodeChecking(false);
+    }
+  };
+
   const handleActivateLicense = (e: React.FormEvent) => {
     e.preventDefault();
     const activated = activateLicenseCode(licenseInput);
@@ -2678,6 +2765,8 @@ export default function App() {
     setLicensedCode(null);
     setLicenseError('');
     setLicenseDeactivatedNotice(true);
+    const savedDemoOk = hasSavedDemoCode();
+    setDemoCodeVerified(savedDemoOk);
     const st = loadDemoStateSync();
     demoUsedMsRef.current = Math.max(demoUsedMsRef.current, st.usedMs);
     demoLastSeenRef.current = Math.max(demoLastSeenRef.current, st.lastSeenTimestamp);
@@ -2689,6 +2778,8 @@ export default function App() {
       setDemoActive(false);
       demoLockedRef.current = true;
     } else {
+      setDemoExpired(false);
+      setDemoActive(savedDemoOk);
       setDemoRemainingMs(Math.max(0, DEMO_TOTAL_MS - demoUsedMsRef.current));
     }
   };
@@ -2697,7 +2788,7 @@ export default function App() {
     const expiredMessage =
       demoTamperReason === 'clock'
         ? 'Detektirano e menuvanje na vreme.'
-        : 'Demo e zavrseno, aktiviraj licenca za prodolzuvanje';
+        : 'Demo e zavrseno, aktiviraj LICENSE kod za prodolzuvanje';
     return (
       <div
         data-safe-area-inset-root="true"
@@ -2797,81 +2888,143 @@ export default function App() {
 
           <h1 className="mt-4 text-[22px] sm:text-[24px] font-black flex items-center gap-2">
             <KeyRound size={22} className="text-primary-bright shrink-0" />
-            {licText.title}
+            {showLicenseInput ? licText.title : 'COCESKI TERCA DEMO'}
           </h1>
 
-          {/* Big & Red License Warning in 3 languages above License input */}
-          <div className="mt-4 rounded-2xl border-2 border-destructive bg-destructive/20 p-4 space-y-2.5 text-destructive-soft">
-            <p className="text-[15px] sm:text-[17px] font-black leading-snug">
-              {LICENSE_WARNINGS.mk}
-            </p>
-            <p className="text-[14px] sm:text-[15px] font-bold leading-snug border-t border-destructive/30 pt-2">
-              {LICENSE_WARNINGS.sr}
-            </p>
-            <p className="text-[14px] sm:text-[15px] font-bold leading-snug border-t border-destructive/30 pt-2">
-              {LICENSE_WARNINGS.en}
-            </p>
-          </div>
+          {!showLicenseInput ? (
+            <div className="mt-4 space-y-3">
+              {demoCodeVerified ? (
+                <button
+                  type="button"
+                  onClick={() => void handleStartDemo()}
+                  className="w-full rounded-xl bg-harmony hover:bg-harmony-dark py-3.5 font-black text-[16px] text-on-light active:scale-[0.98] shadow-glow"
+                >
+                  {demoRemainingMs < DEMO_TOTAL_MS
+                    ? `Demo uste ${formatDemoClock(demoRemainingMs)}`
+                    : t.demoBtn}
+                </button>
+              ) : (
+                <form onSubmit={(e) => void handleSubmitDemoCode(e)} className="space-y-3">
+                  <label className="block space-y-2">
+                    <span className="block text-[14px] font-bold text-foreground/85">
+                      Vnesi DEMO kod za 30 minuti test
+                    </span>
+                    <input
+                      type="text"
+                      value={demoCodeInput}
+                      onChange={(e) => {
+                        setDemoCodeInput(e.target.value);
+                        if (demoCodeError) setDemoCodeError('');
+                      }}
+                      disabled={demoLockRemainingSec > 0 || demoCodeChecking}
+                      placeholder="Vnesi DEMO kod za 30 minuti test"
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="w-full rounded-xl bg-background border border-light/20 px-4 py-3 font-black mono text-[15px] tracking-wider text-foreground uppercase disabled:opacity-50"
+                    />
+                  </label>
 
-          <div className="mt-5 space-y-3">
-            <button
-              type="button"
-              onClick={() => setShowLicenseInput((v) => !v)}
-              className="w-full rounded-xl bg-secondary hover:bg-accent border border-light/15 py-3.5 font-black text-[15px] text-foreground active:scale-[0.98]"
-            >
-              {t.vnesiLicenseBtn}
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleStartDemo()}
-              className="w-full rounded-xl bg-harmony hover:bg-harmony-dark py-3.5 font-black text-[16px] text-on-light active:scale-[0.98] shadow-glow"
-            >
-              {demoRemainingMs < DEMO_TOTAL_MS
-                ? `Demo uste ${formatDemoClock(demoRemainingMs)}`
-                : t.demoBtn}
-            </button>
-          </div>
+                  {demoLockRemainingSec > 0 && (
+                    <p className="rounded-xl border border-destructive bg-destructive/20 px-3.5 py-2.5 text-[14px] font-black text-destructive-soft">
+                      Pogresen kod 3 pati. Vnesuvanjeto e zakluceno uste {demoLockRemainingSec} sekundi.
+                    </p>
+                  )}
 
-          {demoNotice && (
-            <p className="mt-3 rounded-xl border border-destructive bg-destructive/20 px-3.5 py-2.5 text-[14px] font-black text-destructive-soft">
-              {demoNotice}
-            </p>
-          )}
+                  {demoCodeError && demoLockRemainingSec <= 0 && (
+                    <p className="rounded-xl border border-destructive bg-destructive/20 px-3.5 py-2.5 text-[14px] font-black text-destructive-soft">
+                      {demoCodeError}
+                    </p>
+                  )}
 
-          {showLicenseInput && (
-            <form onSubmit={handleActivateLicense} className="mt-4 space-y-3 pt-3 border-t border-light/10">
-              <input
-                type="password"
-                value={licenseInput}
-                onChange={(e) => {
-                  setLicenseInput(e.target.value);
-                  if (licenseError) setLicenseError('');
-                }}
-                placeholder={licText.placeholder}
-                autoComplete="new-password"
-                spellCheck={false}
-                className="w-full rounded-xl bg-background border border-light/20 px-4 py-3 font-black mono text-[15px] tracking-wider text-foreground"
-              />
+                  {demoNotice && (
+                    <p className="rounded-xl border border-destructive bg-destructive/20 px-3.5 py-2.5 text-[14px] font-black text-destructive-soft">
+                      {demoNotice}
+                    </p>
+                  )}
 
-              {licenseDeactivatedNotice && (
-                <p className="rounded-xl border border-warning/60 bg-warning/15 px-3.5 py-2.5 text-[14px] font-black text-warning">
-                  {licText.deactivatedMsg}
-                </p>
-              )}
-
-              {licenseError && (
-                <p className="rounded-xl border border-destructive bg-destructive/20 px-3.5 py-2.5 text-[14px] font-black text-destructive-soft">
-                  {licenseError}
-                </p>
+                  <button
+                    type="submit"
+                    disabled={demoLockRemainingSec > 0 || demoCodeChecking}
+                    className="w-full rounded-xl bg-harmony hover:bg-harmony-dark py-3.5 font-black text-[16px] text-on-light active:scale-[0.98] shadow-glow disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {demoLockRemainingSec > 0
+                      ? `Zakluceno (${demoLockRemainingSec}s)`
+                      : 'Pocni DEMO (30 min)'}
+                  </button>
+                </form>
               )}
 
               <button
-                type="submit"
-                className="w-full rounded-xl bg-primary hover:bg-primary-bright py-3.5 font-black text-[16px] text-foreground active:scale-[0.98]"
+                type="button"
+                onClick={() => {
+                  setShowLicenseInput(true);
+                  setDemoCodeError('');
+                }}
+                className="w-full rounded-xl bg-secondary hover:bg-accent border border-light/15 py-3.5 font-black text-[15px] text-foreground active:scale-[0.98]"
               >
-                {licText.activateBtn}
+                Imam LICENSE kod
               </button>
-            </form>
+            </div>
+          ) : (
+            <>
+              {/* Big & Red License Warning in 3 languages above License input */}
+              <div className="mt-4 rounded-2xl border-2 border-destructive bg-destructive/20 p-4 space-y-2.5 text-destructive-soft">
+                <p className="text-[15px] sm:text-[17px] font-black leading-snug">
+                  {LICENSE_WARNINGS.mk}
+                </p>
+                <p className="text-[14px] sm:text-[15px] font-bold leading-snug border-t border-destructive/30 pt-2">
+                  {LICENSE_WARNINGS.sr}
+                </p>
+                <p className="text-[14px] sm:text-[15px] font-bold leading-snug border-t border-destructive/30 pt-2">
+                  {LICENSE_WARNINGS.en}
+                </p>
+              </div>
+
+              <form onSubmit={handleActivateLicense} className="mt-4 space-y-3 pt-3 border-t border-light/10">
+                <input
+                  type="password"
+                  value={licenseInput}
+                  onChange={(e) => {
+                    setLicenseInput(e.target.value);
+                    if (licenseError) setLicenseError('');
+                  }}
+                  placeholder={licText.placeholder}
+                  autoComplete="new-password"
+                  spellCheck={false}
+                  className="w-full rounded-xl bg-background border border-light/20 px-4 py-3 font-black mono text-[15px] tracking-wider text-foreground"
+                />
+
+                {licenseDeactivatedNotice && (
+                  <p className="rounded-xl border border-warning/60 bg-warning/15 px-3.5 py-2.5 text-[14px] font-black text-warning">
+                    {licText.deactivatedMsg}
+                  </p>
+                )}
+
+                {licenseError && (
+                  <p className="rounded-xl border border-destructive bg-destructive/20 px-3.5 py-2.5 text-[14px] font-black text-destructive-soft">
+                    {licenseError}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  className="w-full rounded-xl bg-primary hover:bg-primary-bright py-3.5 font-black text-[16px] text-foreground active:scale-[0.98]"
+                >
+                  {licText.activateBtn}
+                </button>
+              </form>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowLicenseInput(false);
+                  setLicenseError('');
+                }}
+                className="mt-3 w-full rounded-xl bg-secondary hover:bg-accent border border-light/15 py-3 font-black text-[14px] text-foreground active:scale-[0.98]"
+              >
+                Nazad na DEMO kod
+              </button>
+            </>
           )}
         </div>
       </div>

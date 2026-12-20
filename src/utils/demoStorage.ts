@@ -12,6 +12,17 @@ const IDB_STORE = 'state';
 const IDB_KEY = 'demo';
 const HASH_SALT = 'CTM::d3m0::30m::v2::9x7K!pL4';
 
+// Universal DEMO code hash configuration (plaintext code is NEVER stored in source code).
+// To change the demo code later, replace DEMO_CODE_SHA256_HASH (and DEMO_CODE_FALLBACK_HASH)
+// with the salted hash of the normalized uppercase alphanumeric code (no dashes/spaces).
+const DEMO_CODE_SALT = 'CTM::d3m0c0d3::v1::8pQ2!';
+const DEMO_CODE_SHA256_HASH = 'cdc1c845e5cac80d4c8a1299b7c91272d9c5e6328451fd941d690cc8bcce639b';
+const DEMO_CODE_FALLBACK_HASH = '989f7bf1da46c072683af3b790e9b455';
+const DEMO_CODE_LS_KEY = 'coceski-terca-demo-code-v1';
+const DEMO_CODE_LOCK_LS_KEY = 'coceski-terca-demo-code-lock-v1';
+export const DEMO_CODE_MAX_ATTEMPTS = 3;
+export const DEMO_CODE_LOCK_MS = 60 * 1000;
+
 export type DemoTamperReason = 'clock' | 'hash';
 
 export interface DemoState {
@@ -413,4 +424,136 @@ export function formatDemoClock(ms: number): string {
   const mm = String(Math.floor(totalSec / 60)).padStart(2, '0');
   const ss = String(totalSec % 60).padStart(2, '0');
   return `${mm}:${ss}`;
+}
+
+export function normalizeDemoCode(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+async function computeDemoCodeSha256(normalizedCode: string): Promise<string | null> {
+  try {
+    if (typeof crypto === 'undefined' || !crypto.subtle) return null;
+    const data = new TextEncoder().encode(`${DEMO_CODE_SALT}:${normalizedCode}`);
+    const buf = await crypto.subtle.digest('SHA-256', data);
+    const bytes = new Uint8Array(buf);
+    let hex = '';
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, '0');
+    }
+    return hex;
+  } catch {
+    return null;
+  }
+}
+
+function computeDemoCodeFallbackHash(normalizedCode: string): string {
+  const input = `${DEMO_CODE_SALT}:${normalizedCode}`;
+  return cyrb53(input, 0x9e3779b9) + cyrb53(input.split('').reverse().join(''), 0x85ebca6b);
+}
+
+export function hasSavedDemoCode(): boolean {
+  try {
+    const saved = localStorage.getItem(DEMO_CODE_LS_KEY);
+    if (!saved) return false;
+    return (
+      saved === `sha256:${DEMO_CODE_SHA256_HASH}` ||
+      saved === `cyrb:${DEMO_CODE_FALLBACK_HASH}`
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyAndSaveDemoCode(rawInput: string): Promise<boolean> {
+  const normalized = normalizeDemoCode(rawInput);
+  if (!normalized) return false;
+
+  const sha = await computeDemoCodeSha256(normalized);
+  if (sha !== null) {
+    if (sha === DEMO_CODE_SHA256_HASH) {
+      try {
+        localStorage.setItem(DEMO_CODE_LS_KEY, `sha256:${sha}`);
+      } catch {
+        // ignore storage errors
+      }
+      clearDemoCodeLock();
+      return true;
+    }
+    return false;
+  }
+
+  const fb = computeDemoCodeFallbackHash(normalized);
+  if (fb === DEMO_CODE_FALLBACK_HASH) {
+    try {
+      localStorage.setItem(DEMO_CODE_LS_KEY, `cyrb:${fb}`);
+    } catch {
+      // ignore storage errors
+    }
+    clearDemoCodeLock();
+    return true;
+  }
+  return false;
+}
+
+export interface DemoCodeLockState {
+  attempts: number;
+  lockUntilMs: number;
+}
+
+export function getDemoCodeLockState(): DemoCodeLockState {
+  try {
+    const raw = localStorage.getItem(DEMO_CODE_LOCK_LS_KEY);
+    if (!raw) return { attempts: 0, lockUntilMs: 0 };
+    const parsed = JSON.parse(raw) as Partial<DemoCodeLockState>;
+    const attempts =
+      typeof parsed.attempts === 'number' && Number.isFinite(parsed.attempts)
+        ? Math.max(0, Math.floor(parsed.attempts))
+        : 0;
+    const lockUntilMs =
+      typeof parsed.lockUntilMs === 'number' && Number.isFinite(parsed.lockUntilMs)
+        ? Math.max(0, Math.floor(parsed.lockUntilMs))
+        : 0;
+    if (lockUntilMs > 0 && Date.now() >= lockUntilMs) {
+      clearDemoCodeLock();
+      return { attempts: 0, lockUntilMs: 0 };
+    }
+    return { attempts, lockUntilMs };
+  } catch {
+    return { attempts: 0, lockUntilMs: 0 };
+  }
+}
+
+export function recordDemoCodeFailure(): DemoCodeLockState & { lockedNow: boolean } {
+  const prev = getDemoCodeLockState();
+  const nextAttempts = prev.attempts + 1;
+  if (nextAttempts >= DEMO_CODE_MAX_ATTEMPTS) {
+    const nextState: DemoCodeLockState = {
+      attempts: 0,
+      lockUntilMs: Date.now() + DEMO_CODE_LOCK_MS,
+    };
+    try {
+      localStorage.setItem(DEMO_CODE_LOCK_LS_KEY, JSON.stringify(nextState));
+    } catch {
+      // ignore
+    }
+    return { ...nextState, lockedNow: true };
+  }
+  const nextState: DemoCodeLockState = {
+    attempts: nextAttempts,
+    lockUntilMs: 0,
+  };
+  try {
+    localStorage.setItem(DEMO_CODE_LOCK_LS_KEY, JSON.stringify(nextState));
+  } catch {
+    // ignore
+  }
+  return { ...nextState, lockedNow: false };
+}
+
+export function clearDemoCodeLock(): void {
+  try {
+    localStorage.removeItem(DEMO_CODE_LOCK_LS_KEY);
+  } catch {
+    // ignore
+  }
 }
