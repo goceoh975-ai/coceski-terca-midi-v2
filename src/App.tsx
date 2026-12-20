@@ -1128,7 +1128,7 @@ export default function App() {
           appendLog(
             `OUT CH${origCh + 1}: ${playedHarmonies
               .map((h) => formatMidiNote(h))
-              .join(', ')} • ${elapsed} ms`,
+              .join(', ')} • vel=${harmVel} • ${elapsed} ms`,
             'out'
           );
         }
@@ -3659,7 +3659,11 @@ export default function App() {
                 max={100}
                 step={1}
                 value={harmonyPct}
-                onChange={(e) => setHarmonyPct(Number(e.target.value))}
+                onChange={(e) => {
+                  const nextPct = Math.max(0, Math.min(100, Number(e.target.value)));
+                  settingsRef.current = { ...settingsRef.current, harmonyPct: nextPct };
+                  setHarmonyPct(nextPct);
+                }}
                 aria-label={t.harmonyVolume}
                 className="flex-1 min-w-[100px] accent-primary cursor-pointer"
               />
