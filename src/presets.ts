@@ -53,7 +53,7 @@ export const BUILTIN_PRESETS: readonly BuiltInPreset[] = [
   },
   {
     id: 'builtin-srbski',
-    name: 'Srbski',
+    name: 'Srpski',
     intervals: {
       C: -5,
       'C#': -3,
@@ -177,6 +177,15 @@ export function loadBuiltinOverrides(): Record<string, BuiltinPresetOverride> {
         localStorage.setItem(BUILTIN_OVERRIDES_KEY, JSON.stringify(clean));
       }
       localStorage.setItem(harmonskaA3Key, '1');
+    }
+    const srpskiLabelKey = 'coceski-terca-srpski-label-v1';
+    if (localStorage.getItem(srpskiLabelKey) !== '1') {
+      const sr = clean['builtin-srbski'];
+      if (sr && sr.label.toLowerCase() === 'srbski') {
+        clean['builtin-srbski'] = { label: 'Srpski', intervals: sr.intervals };
+        localStorage.setItem(BUILTIN_OVERRIDES_KEY, JSON.stringify(clean));
+      }
+      localStorage.setItem(srpskiLabelKey, '1');
     }
     return clean;
   } catch {
