@@ -184,11 +184,11 @@ public class MainActivity extends AppCompatActivity {
                     pendingDataCount = 0;
 
                     // Keep Note ON (0x90), Note OFF (0x80), Pitch Bend (0xE0, coalesced),
-                    // CC 64 Sustain, CC 1 Modulation, CC 5 Portamento Time, CC 65 Portamento ON/OFF
+                    // CC 64 Sustain, CC 11 Expression, CC 1 Modulation, CC 5 Portamento Time, CC 65 Portamento ON/OFF, CC 68 Legato
                     if (cmd == 0xE0) {
                         pendingPitchBend.set(((runningStatus & 0xFF) << 16) | (d1 << 8) | d2);
                         enqueued = true;
-                    } else if (cmd == 0x90 || cmd == 0x80 || (cmd == 0xB0 && (d1 == 64 || d1 == 1 || d1 == 5 || d1 == 65))) {
+                    } else if (cmd == 0x90 || cmd == 0x80 || (cmd == 0xB0 && (d1 == 64 || d1 == 11 || d1 == 1 || d1 == 5 || d1 == 65 || d1 == 68))) {
                         boolean isUrgent = cmd == 0x80 || (cmd == 0x90 && d2 == 0) || (cmd == 0xB0 && d1 == 64 && d2 == 0);
                         int currentSize = incomingQueueSize.get();
                         if (currentSize < MAX_INCOMING_QUEUE || isUrgent) {

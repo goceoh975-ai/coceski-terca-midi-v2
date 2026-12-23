@@ -13,7 +13,6 @@ import {
   Settings,
   Trash2,
   TriangleAlert,
-  Volume2,
   X,
 } from 'lucide-react';
 import { KeyRound } from 'lucide-react';
@@ -191,9 +190,10 @@ const harmonyGainCurve = (pct: number): number => {
   return Math.pow(t, 1.4);
 };
 
-const DEFAULT_CH_123: boolean[] = Array.from({ length: 16 }, (_, i) => i < 3);
+const DEFAULT_LISTEN_CH1: boolean[] = Array.from({ length: 16 }, (_, i) => i === 0);
+const DEFAULT_OUTPUT_CH3: boolean[] = Array.from({ length: 16 }, (_, i) => i === 2);
 
-const loadChannelMask = (storageKey: string): boolean[] => {
+const loadChannelMask = (storageKey: string, fallbackMask: boolean[]): boolean[] => {
   try {
     const raw = localStorage.getItem(storageKey);
     if (raw) {
@@ -209,7 +209,7 @@ const loadChannelMask = (storageKey: string): boolean[] => {
   } catch {
     // ignore
   }
-  return [...DEFAULT_CH_123];
+  return [...fallbackMask];
 };
 
 export default function App() {
@@ -228,8 +228,8 @@ export default function App() {
   const [intervalId, setIntervalId] = useState<string>('terca-gorna');
   const [mode] = useState<HarmonyCalcMode>('DIATONIC');
   const [harmonyOn, setHarmonyOn] = useState<boolean>(true);
-  const [sameInstrument, setSameInstrument] = useState<boolean>(true);
-  const [harmonyChannel, setHarmonyChannel] = useState<number>(0);
+  const [sameInstrument, setSameInstrument] = useState<boolean>(false);
+  const [harmonyChannel, setHarmonyChannel] = useState<number>(2);
   const [midiChannel, setMidiChannel] = useState<number>(0);
   const [harmonyPct, setHarmonyPct] = useState<number>(65);
   const [sameVel, setSameVel] = useState<boolean>(false);
@@ -259,10 +259,10 @@ export default function App() {
     return 'first';
   });
   const [listenChannels, setListenChannels] = useState<boolean[]>(() =>
-    loadChannelMask('coceski-terca-listen-channels-v1')
+    loadChannelMask('coceski-terca-listen-channels-v2', DEFAULT_LISTEN_CH1)
   );
   const [outputChannels, setOutputChannels] = useState<boolean[]>(() =>
-    loadChannelMask('coceski-terca-output-channels-v1')
+    loadChannelMask('coceski-terca-output-channels-v2', DEFAULT_OUTPUT_CH3)
   );
 
   const [editOpen, setEditOpen] = useState<boolean>(false);
@@ -298,6 +298,7 @@ export default function App() {
   const [activeHarmonies, setActiveHarmonies] = useState<number[]>([]);
   const [lastPlayed, setLastPlayed] = useState<number | null>(null);
   const [lastHarm, setLastHarm] = useState<number | null>(null);
+  const [lastMidiEvent, setLastMidiEvent] = useState<string>('');
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [monitorLogs, setMonitorLogs] = useState<MonitorItem[]>([]);
   const [holdingSlot, setHoldingSlot] = useState<number | null>(null);
@@ -361,8 +362,7 @@ export default function App() {
     [activeScale, keyName]
   );
 
-  const hasMidiOut = Boolean(selectedOutputId);
-  const effectiveSynthOn = synthOn && !hasMidiOut;
+  const effectiveSynthOn = synthOn;
   const effectiveHarmonyChannel = sameInstrument ? midiChannel : harmonyChannel;
 
   const selectedOutputName = useMemo(
@@ -378,11 +378,21 @@ export default function App() {
     return selectedOutputName;
   }, [selectedOutputName, t.builtinSynthShort]);
 
+  const activeOutputChList = useMemo(() => {
+    const list: number[] = [];
+    for (let i = 0; i < 16; i++) {
+      if (outputChannels[i]) list.push(i);
+    }
+    return list;
+  }, [outputChannels]);
+
   const tercaStatusText = sameInstrument
     ? `${t.sameInstStatusPrefix} (CH ${midiChannel + 1}) - ${targetInstrumentLabel}`
-    : `${t.separateChStatusPrefix} CH ${effectiveHarmonyChannel + 1} (${t.origShort} CH ${
-        midiChannel + 1
-      }) - ${targetInstrumentLabel}`;
+    : `${t.separateChStatusPrefix} CH ${
+        activeOutputChList.length > 0
+          ? activeOutputChList.map((c) => c + 1).join(', ')
+          : effectiveHarmonyChannel + 1
+      } (${t.origShort} CH ${midiChannel + 1}) - ${targetInstrumentLabel}`;
 
   const settingsRef = useRef<HarmonyEngineSettings>({
     keyName,
@@ -458,8 +468,12 @@ export default function App() {
   const androidSelectedInputRef = useRef<string>('');
   const androidSelectedOutputRef = useRef<string>('');
   const filterMidiChannelRef = useRef<boolean>(true);
+  const sameInstrumentRef = useRef<boolean>(sameInstrument);
   const listenChannelsRef = useRef<boolean[]>(listenChannels);
   const outputChannelsRef = useRef<boolean[]>(outputChannels);
+  const hasEditedOutputChannelsRef = useRef<boolean>(false);
+  const recentHarmEchoUntilRef = useRef<Map<string, number>>(new Map());
+  const recentCtrlEchoRef = useRef<Map<string, { val: number; at: number }>>(new Map());
   const midiThruRef = useRef<boolean>(true);
   const demoLockedRef = useRef<boolean>(false);
   const sustainDownByChRef = useRef<Set<number>>(new Set());
@@ -473,6 +487,7 @@ export default function App() {
   const editOpenRef = useRef<boolean>(editOpen);
   const lastPlayedRef = useRef<number | null>(null);
   const lastHarmRef = useRef<number | null>(null);
+  const lastMidiEventRef = useRef<string>('');
   const latencyMsRef = useRef<number | null>(null);
   const uiFlushRafRef = useRef<number | null>(null);
   const uiDirtyRef = useRef<{
@@ -516,6 +531,7 @@ export default function App() {
         dirty.last = false;
         setLastPlayed(lastPlayedRef.current);
         setLastHarm(lastHarmRef.current);
+        setLastMidiEvent(lastMidiEventRef.current);
         setLatencyMs(latencyMsRef.current);
       }
       if (dirty.logs) {
@@ -564,13 +580,17 @@ export default function App() {
   }, [filterMidiChannel]);
 
   useEffect(() => {
+    sameInstrumentRef.current = sameInstrument;
+  }, [sameInstrument]);
+
+  useEffect(() => {
     midiThruRef.current = midiThru;
   }, [midiThru]);
 
   useEffect(() => {
     listenChannelsRef.current = listenChannels;
     try {
-      localStorage.setItem('coceski-terca-listen-channels-v1', JSON.stringify(listenChannels));
+      localStorage.setItem('coceski-terca-listen-channels-v2', JSON.stringify(listenChannels));
     } catch {
       // ignore
     }
@@ -579,7 +599,7 @@ export default function App() {
   useEffect(() => {
     outputChannelsRef.current = outputChannels;
     try {
-      localStorage.setItem('coceski-terca-output-channels-v1', JSON.stringify(outputChannels));
+      localStorage.setItem('coceski-terca-output-channels-v2', JSON.stringify(outputChannels));
     } catch {
       // ignore
     }
@@ -605,7 +625,10 @@ export default function App() {
         window.AndroidMidi.selectOutput(selectedOutputId);
       }
     }
-    if (selectedOutputId && synthRef.current) {
+  }, [selectedOutputId]);
+
+  useEffect(() => {
+    if (!synthOn && synthRef.current) {
       synthRef.current.voices.forEach((v) => stopAndDisconnectVoice(v));
       synthRef.current.voices.clear();
       try {
@@ -616,7 +639,7 @@ export default function App() {
         // ignore
       }
     }
-  }, [selectedOutputId]);
+  }, [synthOn]);
 
   useEffect(() => {
     const inName = (midiInputs.find((i) => i.id === selectedInputId)?.name || '').toLowerCase();
@@ -719,7 +742,7 @@ export default function App() {
         const freq = 440 * Math.pow(2, (midi - 69) / 12);
         const now = s.ctx.currentTime;
         const gain = s.ctx.createGain();
-        const baseVol = (Math.max(0, Math.min(127, velocity)) / 127) * (isHarm ? 0.28 : 0.32);
+        const baseVol = (Math.max(0, Math.min(127, velocity)) / 127) * 0.32;
         const scale = isHarm
           ? settingsRef.current.sameVel
             ? 1
@@ -922,6 +945,9 @@ export default function App() {
             const origEntryForH = activeNoteMapRef.current.get(`${harmCh}:${h}`);
             const stillHeldOrigOnSameCh = Boolean(origEntryForH && origEntryForH.sentOrig);
             if (!stillHeldOrigOnSameCh) {
+              if (harmCh !== origCh) {
+                recentHarmEchoUntilRef.current.set(`${harmCh}:${h}`, Date.now() + 120);
+              }
               sendRawMidi([0x80 + harmCh, h, 0]);
             }
             if (!isHarmonyNoteActiveAnywhere(h)) {
@@ -1081,9 +1107,23 @@ export default function App() {
 
       const rawHarmonies = Array.from(new Set(computeHarmony(midi, cfg)));
       const sendOrig = source === 'screen' || midiThruRef.current;
-      const shouldSendTerca = cfg.harmonyPct > 0 && Boolean(outputChannelsRef.current[origCh]);
+      const targetHarmChannels: number[] = [];
+      if (cfg.harmonyPct > 0) {
+        if (sameInstrumentRef.current) {
+          if (outputChannelsRef.current[origCh]) {
+            targetHarmChannels.push(origCh);
+          }
+        } else {
+          for (let ch = 0; ch < 16; ch++) {
+            if (outputChannelsRef.current[ch]) {
+              targetHarmChannels.push(ch);
+            }
+          }
+        }
+      }
+      const shouldSendTerca = targetHarmChannels.length > 0;
       const playedHarmonies = shouldSendTerca ? rawHarmonies : [];
-      const activeHarmChannels = playedHarmonies.length > 0 ? [origCh] : [];
+      const activeHarmChannels = playedHarmonies.length > 0 ? targetHarmChannels : [];
       const clampedVel = Math.max(1, Math.min(127, velocity));
       const lizgac = Math.max(0, Math.min(100, cfg.harmonyPct));
       const tercaVelocity = cfg.sameVel
@@ -1104,6 +1144,12 @@ export default function App() {
       });
       lastPlayedRef.current = midi;
       lastHarmRef.current = playedHarmonies[0] ?? null;
+      lastMidiEventRef.current =
+        playedHarmonies.length > 0 && activeHarmChannels.length > 0
+          ? `IN CH${origCh + 1} note ${midi} -> OUT CH${activeHarmChannels
+              .map((c) => c + 1)
+              .join(',')} note ${playedHarmonies.join(',')}`
+          : `IN CH${origCh + 1} note ${midi} -> OUT —`;
       uiDirtyRef.current.held = true;
       uiDirtyRef.current.last = true;
 
@@ -1112,29 +1158,30 @@ export default function App() {
       }
 
       const synthHarmToStartSet = new Set<number>();
-      if (playedHarmonies.length > 0) {
-        // Send terca strictly on the matching output channel (CH1->CH1, CH2->CH2, CH3->CH3, ... CH16->CH16)
-        playedHarmonies.forEach((h) => {
-          const refKey = `${origCh}:${h}`;
-          const prevCount = Math.max(0, harmonyRefCountRef.current.get(refKey) ?? 0);
-          const wasActiveAnywhere = isHarmonyNoteActiveAnywhere(h);
-          harmonyRefCountRef.current.set(refKey, prevCount + 1);
-          harmonyOnAtRef.current.set(refKey, nowMs);
-          if (prevCount > 0) {
-            // Retriggering the same terca on the same channel: ALWAYS send Note OFF BEFORE Note ON
-            sendRawMidi([0x80 + origCh, h, 0]);
-          }
-          sendRawMidi([0x90 + origCh, h, tercaVelocity]);
-          if (!wasActiveAnywhere) {
-            synthHarmToStartSet.add(h);
-          }
+      if (playedHarmonies.length > 0 && activeHarmChannels.length > 0) {
+        activeHarmChannels.forEach((harmCh) => {
+          playedHarmonies.forEach((h) => {
+            const refKey = `${harmCh}:${h}`;
+            const prevCount = Math.max(0, harmonyRefCountRef.current.get(refKey) ?? 0);
+            const wasActiveAnywhere = isHarmonyNoteActiveAnywhere(h);
+            harmonyRefCountRef.current.set(refKey, prevCount + 1);
+            harmonyOnAtRef.current.set(refKey, nowMs);
+            if (prevCount > 0) {
+              // Retriggering the same terca on the same channel: ALWAYS send Note OFF BEFORE Note ON
+              sendRawMidi([0x80 + harmCh, h, 0]);
+            }
+            sendRawMidi([0x90 + harmCh, h, tercaVelocity]);
+            if (!wasActiveAnywhere || !synthRef.current?.voices.has(`${h}:h`)) {
+              synthHarmToStartSet.add(h);
+            }
+          });
         });
       }
 
       if (cfg.synthOn) {
-        synthNoteOn(midi, velocity, false);
+        synthNoteOn(midi, clampedVel, false);
         synthHarmToStartSet.forEach((h) => {
-          synthNoteOn(h, velocity, true);
+          synthNoteOn(h, clampedVel, true);
         });
       }
 
@@ -1150,9 +1197,9 @@ export default function App() {
           }`,
           'in'
         );
-        if (playedHarmonies.length > 0) {
+        if (playedHarmonies.length > 0 && activeHarmChannels.length > 0) {
           appendLog(
-            `OUT CH${origCh + 1}: ${playedHarmonies
+            `OUT CH${activeHarmChannels.map((c) => c + 1).join(',')}: ${playedHarmonies
               .map((h) => formatMidiNote(h))
               .join(', ')} • vel=${tercaVelocity} • ${elapsed} ms`,
             'out'
@@ -1188,7 +1235,19 @@ export default function App() {
       lastInputActivityAtRef.current = Date.now();
       const existingEntry = activeNoteMapRef.current.get(noteKey);
       const hadEntry = Boolean(existingEntry);
+      const savedHarmonies = existingEntry?.harmonies ? [...existingEntry.harmonies] : [];
+      const savedHarmChannels = existingEntry?.harmChannels ? [...existingEntry.harmChannels] : [];
       const stoppedHarmonies = releaseNoteVoices(midi, source, ch, existingEntry?.gen);
+      if (hadEntry) {
+        lastMidiEventRef.current =
+          savedHarmonies.length > 0 && savedHarmChannels.length > 0
+            ? `IN CH${ch + 1} note ${midi} OFF -> OUT CH${savedHarmChannels
+                .map((c) => c + 1)
+                .join(',')} note ${savedHarmonies.join(',')} OFF`
+            : `IN CH${ch + 1} note ${midi} OFF -> OUT —`;
+        uiDirtyRef.current.last = true;
+        scheduleUiFlush();
+      }
 
       // Extra safety net: if no keys are held on any channel, force-silence any orphaned harmonies/voices
       if (activeNoteMapRef.current.size === 0) {
@@ -1240,7 +1299,7 @@ export default function App() {
         );
       }
     },
-    [appendLog, releaseNoteVoices, sendRawMidi, syncActiveHarmonyDisplay, synthNoteOff]
+    [appendLog, releaseNoteVoices, scheduleUiFlush, sendRawMidi, syncActiveHarmonyDisplay, synthNoteOff]
   );
 
   const handleIncomingMidiData = useCallback(
@@ -1263,20 +1322,65 @@ export default function App() {
         if (!(isNoteOff && isTrackedOrig)) return;
       }
 
-      // Anti-loop: ignore echoed Note ON/OFF for an active terca note that we sent on this channel
-      if (!isTrackedOrig && (harmonyRefCountRef.current.get(noteKey) ?? 0) > 0) {
+      // Anti-loop: ignore echoed Note ON/OFF for an active or just-released terca note that we sent on this channel
+      const recentEchoUntil = recentHarmEchoUntilRef.current.get(noteKey) ?? 0;
+      const isRecentEcho = recentEchoUntil > Date.now();
+      if (recentEchoUntil > 0 && !isRecentEcho) {
+        recentHarmEchoUntilRef.current.delete(noteKey);
+      }
+      if (
+        !isTrackedOrig &&
+        ((harmonyRefCountRef.current.get(noteKey) ?? 0) > 0 || isRecentEcho)
+      ) {
         if (cmd === 0x90 || cmd === 0x80) return;
       }
+
+      const getControllerDestChannels = (): number[] => {
+        const dest = new Set<number>();
+        if (sameInstrumentRef.current) {
+          if (outputChannelsRef.current[inCh]) dest.add(inCh);
+        } else {
+          for (let ch = 0; ch < 16; ch++) {
+            if (outputChannelsRef.current[ch]) dest.add(ch);
+          }
+        }
+        if (midiThruRef.current) {
+          dest.add(inCh);
+        }
+        return Array.from(dest);
+      };
+
+      const isEchoedController = (): boolean => {
+        const rec = recentCtrlEchoRef.current.get(`${inCh}:${cmd}:${note}`);
+        if (!rec) return false;
+        const now = Date.now();
+        if (now - rec.at > 40) {
+          recentCtrlEchoRef.current.delete(`${inCh}:${cmd}:${note}`);
+          return false;
+        }
+        return rec.val === vel;
+      };
+
+      const forwardController = (ccStatusBase: number, d1Val: number, d2Val: number) => {
+        const now = Date.now();
+        const dests = getControllerDestChannels();
+        dests.forEach((outCh) => {
+          recentCtrlEchoRef.current.set(`${outCh}:${ccStatusBase}:${d1Val}`, {
+            val: d2Val,
+            at: now,
+          });
+          sendRawMidi([ccStatusBase + outCh, d1Val, d2Val]);
+        });
+      };
 
       if (cmd === 0x90 && vel > 0) {
         handleNoteOn(note, vel, 'midi', inCh);
       } else if (isNoteOff) {
         handleNoteOff(note, 'midi', inCh);
       } else if (cmd === 0xb0 && note === 64) {
+        if (isEchoedController()) return;
         lastInputActivityAtRef.current = Date.now();
-        if (outputChannelsRef.current[inCh]) {
-          sendRawMidi([0xb0 + inCh, 64, vel]);
-        }
+        forwardController(0xb0, 64, vel);
         if (vel >= 64) {
           sustainDownByChRef.current.add(inCh);
           idleSinceRef.current = null;
@@ -1288,15 +1392,16 @@ export default function App() {
           appendLog(`CH${inCh + 1} CC 64 = ${vel}`, 'in');
         }
       } else if (cmd === 0xe0) {
-        // Per-channel Pitch Bend only on checked channels
-        if (outputChannelsRef.current[inCh]) {
-          sendRawMidi([0xe0 + inCh, note, vel]);
-        }
-      } else if (cmd === 0xb0 && (note === 1 || note === 5 || note === 65)) {
-        // Per-channel Modulation (CC 1), Portamento Time (CC 5), Portamento ON/OFF (CC 65)
-        if (outputChannelsRef.current[inCh]) {
-          sendRawMidi([0xb0 + inCh, note, vel]);
-        }
+        if (isEchoedController()) return;
+        // Forward Pitch Bend from input channel to harmony output channel(s)
+        forwardController(0xe0, note, vel);
+      } else if (
+        cmd === 0xb0 &&
+        (note === 11 || note === 1 || note === 5 || note === 65 || note === 68)
+      ) {
+        if (isEchoedController()) return;
+        // Forward CC11 Expression, CC1 Modulation, CC5 Portamento Time, CC65 Portamento ON/OFF, CC68 Legato
+        forwardController(0xb0, note, vel);
       }
     },
     [appendLog, handleNoteOff, handleNoteOn, releaseHeldHarmoniesOnSustainUp, sendRawMidi]
@@ -1330,7 +1435,8 @@ export default function App() {
         cmd === 0x90 ||
         cmd === 0x80 ||
         cmd === 0xe0 ||
-        (cmd === 0xb0 && (note === 64 || note === 1 || note === 5 || note === 65));
+        (cmd === 0xb0 &&
+          (note === 64 || note === 11 || note === 1 || note === 5 || note === 65 || note === 68));
       if (!keep) return;
 
       const isUrgent =
@@ -1360,7 +1466,8 @@ export default function App() {
           cmd === 0x90 ||
           cmd === 0x80 ||
           cmd === 0xe0 ||
-          (cmd === 0xb0 && (note === 64 || note === 1 || note === 5 || note === 65));
+          (cmd === 0xb0 &&
+            (note === 64 || note === 11 || note === 1 || note === 5 || note === 65 || note === 68));
         if (!keep) continue;
         const isUrgent =
           cmd === 0x80 || (cmd === 0x90 && vel === 0) || (cmd === 0xb0 && note === 64 && vel === 0);
@@ -2003,6 +2110,11 @@ export default function App() {
       settingsRef.current.midiChannel & 0x0f,
       settingsRef.current.harmonyChannel & 0x0f,
     ]);
+    for (let ch = 0; ch < 16; ch++) {
+      if (outputChannelsRef.current[ch] || listenChannelsRef.current[ch]) {
+        channels.add(ch);
+      }
+    }
     usedChannelsRef.current.forEach((ch) => channels.add(ch & 0x0f));
     const channelList = Array.from(channels);
 
@@ -2941,13 +3053,13 @@ export default function App() {
       >
         <div className="w-full max-w-[600px] rounded-3xl bg-card border border-light/15 p-5 sm:p-6 shadow-2xl">
           <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-3">
               <img
                 src="./icon.png"
                 alt="COCESKI-TERCA-MIDI"
-                className="w-10 h-10 rounded-xl bg-black object-cover shrink-0 border border-light/15"
+                className="w-12 h-12 rounded-xl bg-black object-cover shrink-0 border border-light/15"
               />
-              <p className="text-[12px] tracking-[0.22em] text-foreground/60 font-bold">
+              <p className="text-[15px] sm:text-[16px] tracking-[0.18em] text-foreground/75 font-extrabold">
                 COCESKI-TERCA-MIDI
               </p>
             </div>
@@ -3131,68 +3243,19 @@ export default function App() {
         boxSizing: 'border-box',
         paddingTop: 'var(--safe-area-inset-top)',
         minHeight: '100dvh',
-        background: 'var(--bg)',
+        background: '#131417',
       }}
-      className="overflow-x-clip"
+      className="overflow-x-clip flex flex-col"
     >
       {!licensedCode && demoActive && (
-        <div className="bg-harmony/20 border-b border-harmony/40 px-3 py-2 text-center text-[14px] font-black text-harmony-soft flex items-center justify-center gap-2">
+        <div className="bg-harmony/20 border-b border-harmony/40 px-3 py-1.5 text-center text-[13px] font-black text-harmony-soft flex items-center justify-center gap-2 shrink-0">
           <span>Demo uste {formatDemoClock(demoRemainingMs)}</span>
         </div>
       )}
-      <div className="mx-auto max-w-[1050px] px-3 sm:px-4 pb-4">
-        <h1 className="sr-only">COCESKI-TERCA-MIDI</h1>
 
-        {/* Top Bar */}
-        <div className="flex items-center justify-between gap-2 pt-3 pb-2 flex-wrap">
-          <div className="flex items-center gap-2.5">
-            <img
-              src="./icon.png"
-              alt="COCESKI-TERCA-MIDI"
-              className="w-10 h-10 rounded-xl bg-black object-cover shrink-0 border border-light/15"
-            />
-            <p className="text-[12px] tracking-[0.22em] text-foreground/55 font-bold">
-              COCESKI-TERCA-MIDI
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2.5 sm:gap-3.5 flex-wrap justify-end">
-            {/* Language Switcher: MK / SR / EN */}
-            <div
-              role="group"
-              aria-label="Language"
-              className="inline-flex items-center rounded-lg border border-light/15 bg-secondary/70 overflow-hidden"
-            >
-              {(['mk', 'sr', 'en'] as const).map((code) => (
-                <button
-                  key={code}
-                  type="button"
-                  onClick={() => setLang(code)}
-                  aria-pressed={lang === code}
-                  className={`px-2 py-1 text-[11px] font-black uppercase tracking-wider transition ${
-                    lang === code
-                      ? 'bg-primary text-foreground'
-                      : 'text-foreground/65 hover:text-foreground hover:bg-accent'
-                  }`}
-                >
-                  {code === 'sr' ? 'SRB' : code.toUpperCase()}
-                </button>
-              ))}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setGuideOpen((o) => !o)}
-              className="text-[12px] font-bold text-foreground/60 hover:text-foreground inline-flex items-center gap-1"
-            >
-              <BookOpen size={14} /> {t.help}
-            </button>
-          </div>
-        </div>
-
-        {/* Status Banner */}
-        {statusMsg && (
-          <div className="mb-2 flex items-center justify-between rounded-xl border border-light/10 bg-card px-3 py-2 text-[13px] font-bold text-harmony-soft">
+      {statusMsg && (
+        <div className="mx-auto w-full max-w-[960px] px-3 sm:px-6 pt-2 shrink-0">
+          <div className="flex items-center justify-between rounded-xl border border-light/10 bg-card px-3 py-2 text-[13px] font-bold text-harmony-soft">
             <span>{statusMsg}</span>
             <button
               type="button"
@@ -3203,925 +3266,895 @@ export default function App() {
               <X size={15} />
             </button>
           </div>
-        )}
-
-        {/* Quick Help */}
-        {guideOpen && (
-          <section className="mb-3 rounded-2xl border border-light/10 bg-card p-4 text-[14px] leading-relaxed">
-            <div className="flex justify-between gap-2">
-              <h2 className="text-[16px] font-bold">{t.helpTitle}</h2>
-              <button type="button" onClick={() => setGuideOpen(false)} aria-label={t.close}>
-                <X size={18} />
-              </button>
-            </div>
-            <ol className="mt-2 list-decimal pl-5 space-y-1 text-foreground/80">
-              <li>{t.helpStep1}</li>
-              <li>{t.helpStep2}</li>
-              <li>{t.helpStep3}</li>
-            </ol>
-          </section>
-        )}
-
-        {/* Top 3 Big Buttons: Panic / Strana / Postavki */}
-        <div className="grid grid-cols-[1fr_1.3fr_1fr] gap-2 sm:gap-3">
-          <button
-            type="button"
-            onClick={handlePanic}
-            className={`rounded-2xl font-black text-[18px] sm:text-[20px] py-4 tracking-wide shadow-lg active:scale-[0.98] transition ${
-              panicFlash
-                ? 'bg-warning text-on-light'
-                : 'bg-destructive hover:bg-destructive-bright text-foreground'
-            }`}
-          >
-            {t.panic}
-          </button>
-          <button
-            type="button"
-            onClick={cyclePage}
-            className="rounded-2xl bg-primary hover:bg-primary-bright text-foreground font-black text-[18px] sm:text-[20px] py-4 active:scale-[0.98]"
-          >
-            {t.page} {page}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setEditPage(page);
-              setEditOpen(true);
-            }}
-            className="rounded-2xl bg-secondary hover:bg-accent border border-light/15 text-foreground font-black text-[18px] sm:text-[20px] py-4 inline-flex items-center justify-center gap-2 active:scale-[0.98]"
-          >
-            <Settings size={18} /> {t.settings}
-          </button>
         </div>
+      )}
 
-        {/* 1. Skala: Prazno mesto za kopcinja od skali po izbor na korisnikot */}
-        <section className="mt-3 rounded-2xl bg-card border border-light/10 p-3 sm:p-4">
+      {/* Compact Main Performance Surface (matches reference layout) */}
+      <div className="flex-1 flex flex-col justify-center w-full">
+        <main className="w-full max-w-[950px] mx-auto p-[12px] flex flex-col gap-[10px]">
+          {/* Top Bar: Logo, COCESKI-TERCA-MIDI, MK / SRB / EN, Help */}
           <div className="flex items-center justify-between gap-2 flex-wrap">
-            <h2 className="text-[18px] sm:text-[20px] font-black flex items-center gap-2">
-              <Music size={18} className="text-harmony" /> {t.scales}:{' '}
-              <span className="text-harmony">
-                {activeScale ? activeScale.label : t.addScalePlaceholder}
-              </span>
-            </h2>
+            <div className="flex items-center gap-3">
+              <img
+                src="./icon.png"
+                alt="COCESKI-TERCA-MIDI"
+                className="w-12 h-12 rounded-xl bg-black object-cover shrink-0 border border-light/15"
+              />
+              <h1 className="text-[15px] sm:text-[17px] tracking-[0.18em] text-foreground/75 font-extrabold">
+                COCESKI-TERCA-MIDI
+              </h1>
+            </div>
 
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-2.5 sm:gap-3.5 flex-wrap justify-end">
+              <div
+                role="group"
+                aria-label="Language"
+                className="inline-flex items-center rounded-lg border border-light/15 bg-secondary/70 overflow-hidden"
+              >
+                {(['mk', 'sr', 'en'] as const).map((code) => (
+                  <button
+                    key={code}
+                    type="button"
+                    onClick={() => setLang(code)}
+                    aria-pressed={lang === code}
+                    className={`px-2.5 py-1.5 text-[11px] font-black uppercase tracking-wider transition ${
+                      lang === code
+                        ? 'bg-primary text-foreground'
+                        : 'text-foreground/65 hover:text-foreground hover:bg-accent'
+                    }`}
+                  >
+                    {code === 'sr' ? 'SRB' : code.toUpperCase()}
+                  </button>
+                ))}
+              </div>
+
               <button
                 type="button"
-                onClick={handleRestoreAllBuiltins}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-secondary hover:bg-accent border border-light/15 px-3 py-2 text-[12px] font-black text-foreground/85"
+                onClick={() => setGuideOpen((o) => !o)}
+                className="text-[12px] font-bold text-foreground/65 hover:text-foreground inline-flex items-center gap-1"
               >
-                <RotateCcw size={14} /> {t.restoreBuiltins}
-              </button>
-              <button
-                type="button"
-                onClick={openNewScaleCreator}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-primary hover:bg-primary-bright px-3.5 py-2 text-[13px] font-black text-foreground"
-              >
-                <Plus size={15} />{' '}
-                {scaleCreatorOpen && !editingScaleRecordId ? t.closeCreator : t.createScale}
+                <BookOpen size={14} /> {t.help}
               </button>
             </div>
           </div>
 
-          {/* Prostor za poveke kopcinja od skali po tvoj izbor */}
-          <div className="mt-3 min-h-[120px] rounded-xl border border-light/10 bg-background/40 p-2.5">
+          {guideOpen && (
+            <section className="rounded-2xl border border-light/10 bg-card p-3.5 text-[13px] leading-relaxed">
+              <div className="flex justify-between gap-2">
+                <h2 className="text-[15px] font-bold">{t.helpTitle}</h2>
+                <button type="button" onClick={() => setGuideOpen(false)} aria-label={t.close}>
+                  <X size={16} />
+                </button>
+              </div>
+              <ol className="mt-1.5 list-decimal pl-5 space-y-1 text-foreground/80">
+                <li>{t.helpStep1}</li>
+                <li>{t.helpStep2}</li>
+                <li>{t.helpStep3}</li>
+              </ol>
+            </section>
+          )}
+
+          {/* Row 1: Panic / Strana {page} / Podesuvanje */}
+          <div className="grid grid-cols-[1fr_1.3fr_1fr] gap-2 sm:gap-3">
+            <button
+              type="button"
+              onClick={handlePanic}
+              className={`rounded-2xl font-black text-[16px] sm:text-[18px] py-3.5 sm:py-4 tracking-wide shadow-lg active:scale-[0.98] transition ${
+                panicFlash
+                  ? 'bg-warning text-on-light'
+                  : 'bg-destructive hover:bg-destructive-bright text-foreground'
+              }`}
+            >
+              {t.panic}
+            </button>
+
+            <button
+              type="button"
+              onClick={cyclePage}
+              className="rounded-2xl bg-primary hover:bg-primary-bright text-foreground font-black text-[16px] sm:text-[18px] py-3.5 sm:py-4 active:scale-[0.98] transition"
+            >
+              {t.page} {page}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setEditPage(page);
+                setEditOpen(true);
+              }}
+              aria-label={t.settings}
+              className="rounded-2xl bg-secondary hover:bg-accent border border-light/15 text-foreground font-black text-[16px] sm:text-[18px] py-3.5 sm:py-4 inline-flex items-center justify-center gap-2 active:scale-[0.98] transition"
+            >
+              <Settings size={18} /> {t.settings}
+            </button>
+          </div>
+
+          {/* Row 2: Scale / Preset Buttons */}
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-stretch gap-[10px]">
             {allScales.length === 0 ? (
-              <div className="h-full min-h-[104px] flex flex-col items-center justify-center text-center gap-2.5 p-3">
-                <p className="text-[14px] font-bold text-foreground/65">
-                  {t.emptyScalesPrompt}
-                </p>
-                <div className="flex flex-wrap items-center justify-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleRestoreAllBuiltins}
-                    className="inline-flex items-center gap-2 rounded-xl bg-secondary hover:bg-accent border border-light/15 px-4 py-2.5 text-[14px] font-black text-foreground"
-                  >
-                    <RotateCcw size={16} /> {t.restoreBuiltins}
-                  </button>
-                  {!scaleCreatorOpen && (
-                    <button
-                      type="button"
-                      onClick={openNewScaleCreator}
-                      className="inline-flex items-center gap-2 rounded-xl bg-harmony hover:bg-harmony-dark px-5 py-2.5 text-[14px] font-black text-foreground"
-                    >
-                      <Plus size={16} /> {t.createFirstScale}
-                    </button>
-                  )}
-                </div>
-              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditPage(page);
+                  setEditOpen(true);
+                  openNewScaleCreator();
+                }}
+                className="col-span-2 sm:flex-1 min-h-[52px] sm:min-h-[56px] rounded-[11px] hw-btn text-white/80 font-bold text-[14px] flex items-center justify-center gap-2 px-4 active:scale-[0.98] transition"
+              >
+                <Plus size={16} /> {t.createScale}
+              </button>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2">
-                {allScales.map((s) => {
-                  const active = scaleId === s.id && !(scaleCreatorOpen && livePreviewCustom);
-                  const editingThis = scaleCreatorOpen && editingScaleRecordId === s.recordId;
-                  const isBuiltin = BUILTIN_PRESETS.some((p) => p.id === s.id);
-                  const isBuiltinEdited = isBuiltin && Boolean(builtinOverrides[s.id]);
-                  return (
-                    <div
-                      key={s.id}
-                      className={`rounded-xl border flex items-center transition ${
-                        editingThis
-                          ? 'bg-primary/25 text-foreground border-primary-bright'
-                          : active
-                          ? 'bg-harmony text-foreground border-light shadow-glow'
-                          : 'bg-secondary text-foreground/90 border-light/10 hover:bg-accent'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setScaleId(s.id);
-                          if (s.intervals && intervalId === 'terca-dolna') {
-                            setIntervalId('terca-gorna');
-                          }
-                        }}
-                        className="flex-1 py-3 px-3 text-left min-w-0"
-                      >
-                        <span className="font-black text-[15px] block truncate">{s.label}</span>
-                        <span
-                          className={`text-[11px] font-semibold block ${
-                            active ? 'text-foreground/85' : 'text-foreground/50'
-                          }`}
-                        >
-                          {s.intervals ? t.correctionLabel : `${s.note} • ${s.pattern.length} ${t.tonesUnit}`}
-                        </span>
-                      </button>
-
-                      {s.custom && (
-                        <div className="flex items-center gap-0.5 mr-1.5 shrink-0">
-                          {isBuiltinEdited && (
-                            <button
-                              type="button"
-                              onClick={() => handleResetBuiltinPreset(s.id)}
-                              aria-label={`${t.resetLabel} ${s.label}`}
-                              title={t.resetLabel}
-                              className="rounded-lg px-1.5 py-1 text-[11px] font-black text-foreground/85 hover:bg-accent inline-flex items-center gap-0.5"
-                            >
-                              <RotateCcw size={13} /> {t.resetLabel}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => openEditCustomScale(s)}
-                            aria-label={`${t.editIntervalsTitle} ${s.label}`}
-                            title={t.editIntervalsTitle}
-                            className="rounded-lg p-1.5 text-foreground/75 hover:bg-primary hover:text-foreground"
-                          >
-                            <Pencil size={14} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteCustomScale(s.recordId)}
-                            aria-label={`${t.deleteLabel} ${s.label}`}
-                            title={t.deleteLabel}
-                            className="rounded-lg p-1.5 text-foreground/75 hover:bg-destructive hover:text-foreground"
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-
-                {!scaleCreatorOpen && (
+              allScales.map((s) => {
+                const active = scaleId === s.id && !(scaleCreatorOpen && livePreviewCustom);
+                return (
                   <button
+                    key={s.id}
                     type="button"
-                    onClick={openNewScaleCreator}
-                    className="rounded-xl border border-dashed border-light/20 bg-card/40 hover:bg-secondary/70 py-3 px-3 flex items-center justify-center gap-1.5 text-[13px] font-black text-foreground/70 hover:text-foreground transition"
+                    onClick={() => {
+                      setScaleId(s.id);
+                      if (s.intervals && intervalId === 'terca-dolna') {
+                        setIntervalId('terca-gorna');
+                      }
+                    }}
+                    aria-pressed={active}
+                    className={`relative sm:flex-1 min-w-0 sm:min-w-[110px] min-h-[52px] sm:min-h-[56px] rounded-[11px] px-3 font-bold text-[14px] sm:text-[15px] text-white flex items-center justify-center active:scale-[0.98] transition ${
+                      active ? 'hw-btn-active-blue' : 'hw-btn text-white/90'
+                    }`}
                   >
-                    <Plus size={15} /> {t.addScale}
+                    <span
+                      className={`absolute top-2 right-2 w-1.5 h-1.5 rounded-full ${
+                        active
+                          ? 'bg-white shadow-[0_0_6px_rgba(255,255,255,0.95)]'
+                          : 'bg-white/25'
+                      }`}
+                    />
+                    <span className="truncate">{s.label}</span>
                   </button>
-                )}
-              </div>
+                );
+              })
             )}
           </div>
 
-          {/* Direct Custom Scale Creator with per-note +/- Interval Correction */}
-          {scaleCreatorOpen && (
-            <div className="mt-3 rounded-xl border border-primary/50 bg-background p-3 sm:p-4">
-              <div className="flex flex-wrap items-end justify-between gap-3">
-                <label className="flex-1 min-w-[200px] text-[13px] font-bold">
-                  {editingScaleRecordId ? t.editScaleName : t.newScaleName}
-                  <input
-                    value={newScaleName}
-                    onChange={(e) => setNewScaleName(e.target.value)}
-                    placeholder={t.scaleNamePlaceholder}
-                    className="mt-1 w-full rounded-xl bg-card border border-light/15 px-3 py-2.5 font-bold text-[15px]"
-                  />
-                </label>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  {editingScaleRecordId &&
-                    BUILTIN_PRESETS.some((p) => p.id === editingScaleRecordId) && (
-                      <button
-                        type="button"
-                        onClick={() => handleResetBuiltinPreset(editingScaleRecordId)}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-secondary hover:bg-accent border border-light/15 px-3.5 py-2.5 text-[13px] font-black text-foreground"
-                      >
-                        <RotateCcw size={15} /> {t.resetLabel}
-                      </button>
-                    )}
-                  <button
-                    type="button"
-                    onClick={handleSaveCustomScale}
-                    className="inline-flex items-center gap-2 rounded-xl bg-harmony hover:bg-harmony-dark px-5 py-2.5 text-[14px] font-black text-foreground"
-                  >
-                    <Save size={16} />{' '}
-                    {editingScaleRecordId ? t.saveChanges : t.saveScale}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setScaleCreatorOpen(false);
-                      setEditingScaleRecordId(null);
-                    }}
-                    className="inline-flex items-center gap-1 rounded-xl bg-secondary hover:bg-accent border border-light/15 px-3.5 py-2.5 text-[13px] font-bold"
-                  >
-                    <X size={15} /> {t.cancel}
-                  </button>
-                </div>
-              </div>
-
-              {/* Quick Start Templates + Live Test Toggle */}
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[12px] font-bold text-foreground/60 mr-1">
-                    {t.startFrom}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => applyCreatorPreset('major-up')}
-                    className="rounded-lg bg-secondary hover:bg-accent border border-light/10 px-2.5 py-1 text-[12px] font-bold"
-                  >
-                    {t.majorUp}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applyCreatorPreset('major-down')}
-                    className="rounded-lg bg-secondary hover:bg-accent border border-light/10 px-2.5 py-1 text-[12px] font-bold"
-                  >
-                    {t.majorDown}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applyCreatorPreset('minor-up')}
-                    className="rounded-lg bg-secondary hover:bg-accent border border-light/10 px-2.5 py-1 text-[12px] font-bold"
-                  >
-                    {t.minorUp}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applyCreatorPreset('minor-down')}
-                    className="rounded-lg bg-secondary hover:bg-accent border border-light/10 px-2.5 py-1 text-[12px] font-bold"
-                  >
-                    {t.minorDown}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applyCreatorPreset('zero')}
-                    className="rounded-lg bg-secondary hover:bg-accent border border-light/10 px-2.5 py-1 text-[12px] font-bold inline-flex items-center gap-1"
-                  >
-                    <RotateCcw size={12} /> {t.zeroReset}
-                  </button>
-                </div>
-
-                <label className="inline-flex items-center gap-2 text-[12px] font-bold text-harmony-soft cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={livePreviewCustom}
-                    onChange={(e) => setLivePreviewCustom(e.target.checked)}
-                    className="w-4 h-4 accent-harmony"
-                  />
-                  {t.liveTestLabel}
-                </label>
-              </div>
-
-              <p className="mt-2.5 text-[12px] text-foreground/65">
-                {t.creatorHintPre} <b className="text-foreground">-</b> &amp; <b className="text-foreground">+</b> {t.creatorHintMid} <b>0</b> {t.creatorHintPost}
-              </p>
-
-              {/* 12 Tone Interval Correction Grid */}
-              <div className="mt-2.5 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2">
-                {Array.from({ length: 12 }, (_, idx) => {
-                  const rootPc = KEY_TO_PC[keyName] ?? 0;
-                  const notePc = (rootPc + idx) % 12;
-                  const noteLabel = KEY_NAMES[notePc];
-                  const offset = newScaleIntervals[idx] ?? 0;
-                  const targetPc = ((notePc + offset) % 12 + 12) % 12;
-                  const targetLabel = KEY_NAMES[targetPc];
-                  const isCurrentlyHeld = heldNotes.some((n) => pitchClass(n) === notePc);
-                  const isLastPlayedTone = lastPlayed != null && pitchClass(lastPlayed) === notePc;
-
-                  return (
-                    <div
-                      key={idx}
-                      className={`rounded-xl border p-2 transition ${
-                        isCurrentlyHeld || isLastPlayedTone
-                          ? 'bg-destructive/15 border-destructive-bright'
-                          : offset > 0
-                          ? 'bg-card border-harmony/45'
-                          : offset < 0
-                          ? 'bg-card border-primary/50'
-                          : 'bg-card/60 border-light/10'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="font-black text-[15px]">
-                          {noteLabel}
-                          {idx === 0 && (
-                            <span className="ml-1 text-[10px] font-bold text-primary-bright">
-                              {t.rootShort}
-                            </span>
-                          )}
-                        </span>
-                        <span
-                          className={`mono text-[11px] font-bold ${
-                            offset > 0
-                              ? 'text-harmony'
-                              : offset < 0
-                              ? 'text-primary-bright'
-                              : 'text-foreground/40'
-                          }`}
-                        >
-                          {offset === 0 ? t.offShort : `→ ${targetLabel}`}
-                        </span>
-                      </div>
-
-                      <div className="mt-2 flex items-center justify-between gap-1">
-                        <button
-                          type="button"
-                          onClick={() => adjustDraftInterval(idx, -1)}
-                          aria-label={`-1 ${noteLabel}`}
-                          className="w-8 h-8 rounded-lg bg-secondary hover:bg-accent border border-light/15 grid place-items-center active:scale-95"
-                        >
-                          <Minus size={14} />
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => setDraftIntervalZero(idx)}
-                          title={t.clickResetZero}
-                          className={`mono flex-1 py-1 rounded-md text-center font-black text-[15px] ${
-                            offset > 0
-                              ? 'text-harmony'
-                              : offset < 0
-                              ? 'text-primary-bright'
-                              : 'text-foreground/40'
-                          }`}
-                        >
-                          {offset > 0 ? `+${offset}` : offset}
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => adjustDraftInterval(idx, 1)}
-                          aria-label={`+1 ${noteLabel}`}
-                          className="w-8 h-8 rounded-lg bg-secondary hover:bg-accent border border-light/15 grid place-items-center active:scale-95"
-                        >
-                          <Plus size={14} />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+          {/* Row 3: Tonalitet + Single-Octave Piano */}
+          <section className="mt-4 sm:mt-6 flex flex-col sm:flex-row sm:items-center gap-[10px] sm:gap-4">
+            <div className="shrink-0 sm:min-w-[114px] text-[15px] sm:text-[16px] font-semibold text-white/95">
+              {t.tonality}: <span className="font-bold">{keyName}</span>
             </div>
-          )}
 
-          {/* Interval Buttons */}
-          {activeScale && (
-            activeScale.intervals ? (
-              <div className="mt-3 pt-3 border-t border-light/10 grid grid-cols-2 sm:grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIntervalId('terca-gorna')}
-                  className={`rounded-xl py-3 px-3 text-center font-black text-[14px] border transition ${
-                    intervalId !== 'dvojna'
-                      ? 'bg-primary text-foreground border-primary-bright'
-                      : 'bg-secondary text-foreground/85 border-light/10 hover:bg-accent'
-                  }`}
-                >
-                  {t.customOrderBtn}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIntervalId('dvojna')}
-                  className={`rounded-xl py-3 px-3 text-center font-black text-[14px] border transition ${
-                    intervalId === 'dvojna'
-                      ? 'bg-primary text-foreground border-primary-bright'
-                      : 'bg-secondary text-foreground/85 border-light/10 hover:bg-accent'
-                  }`}
-                >
-                  {t.doubleCustomBtn}
-                </button>
-                {activeScale.custom && activeScale.recordId && (
-                  <button
-                    type="button"
-                    onClick={() => openEditCustomScale(activeScale)}
-                    className="col-span-2 sm:col-span-1 rounded-xl py-3 px-3 text-center font-black text-[14px] bg-secondary hover:bg-accent border border-light/15 inline-flex items-center justify-center gap-1.5"
-                  >
-                    <Pencil size={14} /> {t.editIntervalsBtn}
-                  </button>
-                )}
-              </div>
-            ) : (
-              <div className="mt-3 pt-3 border-t border-light/10 grid grid-cols-3 gap-2">
-                {allIntervals.map((iv) => {
-                  const active = intervalId === iv.id;
-                  const label =
-                    iv.id === 'terca-gorna'
-                      ? t.intervalUp
-                      : iv.id === 'terca-dolna'
-                      ? t.intervalDown
-                      : t.intervalDouble;
+            <div className="flex-1 relative select-none h-[84px] sm:h-[104px]">
+              <div className="absolute inset-0 flex gap-[3px]">
+                {WHITE_KEYS.map((wk) => {
+                  const active = keyName === wk;
                   return (
                     <button
-                      key={iv.id}
+                      key={wk}
                       type="button"
-                      onClick={() => setIntervalId(iv.id)}
-                      className={`rounded-xl py-3 px-2 text-center font-black text-[15px] border transition ${
+                      onClick={() => setKeyName(wk)}
+                      aria-label={`Tonalitet ${wk}`}
+                      aria-pressed={active}
+                      className={`flex-1 rounded-b-[6px] rounded-t-[3px] border text-[14px] font-bold flex items-end justify-center pb-2 transition active:scale-[0.98] ${
                         active
-                          ? 'bg-primary text-foreground border-primary-bright'
-                          : 'bg-secondary text-foreground/85 border-light/10 hover:bg-accent'
+                          ? 'bg-gradient-to-b from-[#6ca8ff] to-[#2e74e4] text-white border-[#8bc0ff]'
+                          : 'bg-gradient-to-b from-[#f4f5f7] to-[#dadde3] text-[#17191c] border-black/40 hover:from-white hover:to-[#e7e9ee]'
                       }`}
                     >
-                      {label}
+                      {wk}
                     </button>
                   );
                 })}
               </div>
-            )
-          )}
-        </section>
 
-        {/* 2. Tonalitet Selector */}
-        <section className="mt-3 rounded-2xl bg-card border border-light/10 p-3 sm:p-4">
-          <div className="flex items-baseline justify-between gap-2 flex-wrap">
-            <h2 className="text-[20px] font-black">
-              {t.tonality}: <span className="text-primary-bright">{keyName}</span>
-            </h2>
-            <span className="text-[12px] text-foreground/55">
-              {t.tonalityHint}
-            </span>
-          </div>
-
-          <div className="mt-3 relative select-none" style={{ height: 86 }}>
-            <div className="absolute inset-0 flex gap-[3px]">
-              {WHITE_KEYS.map((wk) => (
-                <button
-                  key={wk}
-                  type="button"
-                  onClick={() => setKeyName(wk)}
-                  aria-label={`Tonalitet ${wk}`}
-                  className={`flex-1 rounded-b-xl rounded-t-md border text-[16px] font-black flex items-end justify-center pb-2 transition active:scale-[0.98] ${
-                    keyName === wk
-                      ? 'bg-primary text-foreground border-primary-bright'
-                      : 'bg-key-light text-background border-key-border/20 hover:bg-light'
-                  }`}
-                >
-                  {wk}
-                </button>
-              ))}
+              <div className="absolute inset-0 pointer-events-none">
+                {BLACK_KEYS.map((bk) => {
+                  const leftPct = (getWhiteKeyCountBefore(bk) / 7) * 100;
+                  const unitPct = (1 / 7) * 100;
+                  const active = keyName === bk;
+                  return (
+                    <button
+                      key={bk}
+                      type="button"
+                      onClick={() => setKeyName(bk)}
+                      aria-label={`Tonalitet ${bk}`}
+                      aria-pressed={active}
+                      className={`pointer-events-auto absolute top-0 rounded-b-[5px] border text-[11px] sm:text-[12px] font-bold flex items-end justify-center pb-1.5 transition active:scale-[0.97] ${
+                        active
+                          ? 'bg-gradient-to-b from-[#5596fa] to-[#235ec4] text-white border-[#93c5fd]'
+                          : 'bg-gradient-to-b from-[#50545b] via-[#2b2e33] to-[#16171a] text-white border-[#0c0d0f] shadow-[0_3px_6px_rgba(0,0,0,0.65)]'
+                      }`}
+                      style={{
+                        left: `calc(${leftPct}% - ${unitPct * 0.28}%)`,
+                        width: `${unitPct * 0.56}%`,
+                        height: '58%',
+                        zIndex: 2,
+                      }}
+                    >
+                      {bk}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
+          </section>
 
-            <div className="absolute inset-0 pointer-events-none">
-              {BLACK_KEYS.map((bk) => {
-                const leftPct = (getWhiteKeyCountBefore(bk) / 7) * 100;
-                const unitPct = (1 / 7) * 100;
-                const active = keyName === bk;
-                return (
-                  <button
-                    key={bk}
-                    type="button"
-                    onClick={() => setKeyName(bk)}
-                    aria-label={`Tonalitet ${bk}`}
-                    className={`pointer-events-auto absolute top-0 rounded-b-lg border text-[13px] font-bold flex items-start justify-center pt-2 ${
-                      active
-                        ? 'bg-primary text-foreground border-primary-bright'
-                        : 'bg-key-black text-foreground border-key-border'
-                    }`}
-                    style={{
-                      left: `calc(${leftPct}% - ${unitPct * 0.3}%)`,
-                      width: `${unitPct * 0.6}%`,
-                      height: '62%',
-                      zIndex: 2,
-                    }}
-                  >
-                    {bk}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </section>
-
-        {/* 3. Oktava & Jacina & Sviris */}
-        <section className="mt-3 rounded-2xl bg-card border border-light/10 p-3 sm:p-4">
-          <div className="flex flex-wrap items-center gap-x-8 gap-y-3">
+          {/* Row 4: Oktava terce & Jacina terce */}
+          <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-[10px]">
             <div className="flex items-center gap-3">
-              <span className="text-[16px] font-bold">{t.octaveShift}</span>
-              <div className="flex items-center gap-2">
+              <span className="text-[15px] font-medium text-white/90">{t.octaveShift}</span>
+              <div className="flex items-center gap-2.5">
                 <button
                   type="button"
                   onClick={() => setOctaveShift((o) => Math.max(-2, o - 1))}
                   aria-label="-1"
-                  className="w-10 h-10 rounded-xl bg-secondary border border-light/15 grid place-items-center hover:bg-accent"
+                  className="min-w-[52px] h-[44px] rounded-[10px] hw-btn text-white grid place-items-center active:scale-95 transition"
                 >
-                  <Minus size={18} />
+                  <Minus size={16} />
                 </button>
-                <span className="mono w-9 text-center font-black text-[20px]">
+                <span className="mono w-7 text-center font-bold text-[18px] text-white">
                   {octaveShift > 0 ? `+${octaveShift}` : octaveShift}
                 </span>
                 <button
                   type="button"
                   onClick={() => setOctaveShift((o) => Math.min(2, o + 1))}
                   aria-label="+1"
-                  className="w-10 h-10 rounded-xl bg-secondary border border-light/15 grid place-items-center hover:bg-accent"
+                  className="min-w-[52px] h-[44px] rounded-[10px] hw-btn text-white grid place-items-center active:scale-95 transition"
                 >
-                  <Plus size={18} />
+                  <Plus size={16} />
                 </button>
               </div>
             </div>
 
-            <div className="flex items-center gap-3 flex-1 min-w-[200px]">
-              <span className="text-[16px] font-bold whitespace-nowrap">{t.harmonyVolume}</span>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                step={1}
-                value={harmonyPct}
-                onChange={(e) => {
-                  const nextPct = Math.max(0, Math.min(100, Number(e.target.value)));
-                  settingsRef.current = { ...settingsRef.current, harmonyPct: nextPct };
-                  setHarmonyPct(nextPct);
-                }}
-                aria-label={t.harmonyVolume}
-                className="flex-1 min-w-[100px] accent-primary cursor-pointer"
-              />
-              <span className="mono font-black text-[17px] w-[58px] text-right">
+            <div className="flex items-center gap-3 flex-1 min-w-[240px]">
+              <span className="text-[15px] font-medium text-white/90 whitespace-nowrap">
+                {t.harmonyVolume}
+              </span>
+              <div className="relative flex-1 min-w-[110px] flex items-center h-8">
+                <div className="absolute inset-x-0 h-[5px] rounded-full bg-[#2c3037] overflow-hidden pointer-events-none">
+                  <div
+                    className="h-full bg-[#22c55e]"
+                    style={{ width: `${harmonyPct}%` }}
+                  />
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={harmonyPct}
+                  onChange={(e) => {
+                    const nextPct = Math.max(0, Math.min(100, Number(e.target.value)));
+                    settingsRef.current = { ...settingsRef.current, harmonyPct: nextPct };
+                    setHarmonyPct(nextPct);
+                  }}
+                  aria-label={t.harmonyVolume}
+                  className="terca-green-slider relative z-10 w-full bg-transparent"
+                />
+              </div>
+              <span className="mono font-semibold text-[15px] text-white/90 w-[52px] text-right">
                 {harmonyPct} %
               </span>
             </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setHarmonyOn((h) => !h)}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-[13px] font-black border ${
-                  harmonyOn
-                    ? 'bg-harmony/20 text-harmony-soft border-harmony/50'
-                    : 'bg-secondary text-foreground/60 border-light/10'
-                }`}
-              >
-                <Volume2 size={15} /> {harmonyOn ? t.harmonyOn : t.harmonyOff}
-              </button>
-
-              <button
-                type="button"
-                onClick={handlePanic}
-                title="PANIC / STOP TONOVI (CC 120 + CC 123)"
-                className={`inline-flex items-center gap-1 rounded-xl px-3 py-2 text-[12px] font-black tracking-wide active:scale-[0.97] transition ${
-                  panicFlash
-                    ? 'bg-warning text-on-light'
-                    : 'bg-destructive hover:bg-destructive-bright text-foreground'
-                }`}
-              >
-                <TriangleAlert size={14} /> PANIC / STOP TONOVI
-              </button>
-            </div>
           </div>
-
-          <div className="mt-3 pt-3 border-t border-light/10 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <p className="text-[13px] font-black text-harmony-soft flex items-center gap-2 flex-wrap">
-                <span>{tercaStatusText}</span>
-                {hasMidiOut && (
-                  <span className="rounded-md bg-secondary border border-light/10 px-2 py-0.5 text-[11px] font-bold text-foreground/75">
-                    {t.webAudioOffBadge}
-                  </span>
-                )}
-              </p>
-              <p className="mt-1 text-[19px] sm:text-[22px] font-black">
-                {lastPlayed == null ? (
-                  <>
-                    {t.playing}: <span className="text-foreground/40">—</span>
-                  </>
-                ) : (
-                  <>
-                    {t.playing}: <span className="text-foreground">{formatMidiNote(lastPlayed)}</span>
-                    {lastHarm != null ? (
-                      <>
-                        {' + '}
-                        <span className="text-harmony">{formatMidiNote(lastHarm)}</span>{' '}
-                        <span className="text-foreground/55 font-bold text-[15px]">
-                          ({lastHarm - lastPlayed > 0 ? `+${lastHarm - lastPlayed}` : lastHarm - lastPlayed}) •{' '}
-                          {activeScale?.intervals && intervalId !== 'dvojna'
-                            ? activeScale.label
-                            : activeInterval.id === 'terca-gorna'
-                            ? t.intervalUp
-                            : activeInterval.id === 'terca-dolna'
-                            ? t.intervalDown
-                            : t.intervalDouble}
-                        </span>
-                      </>
-                    ) : (
-                      <span className="ml-2 text-foreground/45 font-bold text-[14px]">
-                        — {t.noHarmony}
-                      </span>
-                    )}
-                  </>
-                )}
-              </p>
-            </div>
-            <p className="text-[12px] text-foreground/50">
-              {latencyMs != null ? `${latencyMs} ms • ` : ''}
-              {t.held}: {heldNotes.length ? heldNotes.map((n) => formatMidiNote(n)).join(', ') : '—'}
-            </p>
-          </div>
-        </section>
-
-        {/* 4. Strana Preset Slots */}
-        <section className="mt-3 rounded-2xl bg-card border border-light/10 p-3">
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <p className="text-[13px] font-bold text-foreground/70">
-              {t.page} {page} — {t.quickSlots}{' '}
-              <span className="text-foreground/40 font-semibold">
-                ({t.quickSlotsHint})
-              </span>
-            </p>
-          </div>
-
-          <div className="mt-2 grid grid-cols-4 gap-2">
-            {[0, 1, 2, 3].map((i) => {
-              const slotIdx = (page - 1) * 4 + i;
-              const saved = savedSlots[slotIdx];
-              const isHolding = holdingSlot === slotIdx;
-              return (
-                <button
-                  key={slotIdx}
-                  type="button"
-                  onPointerDown={() => handleSlotPointerDown(slotIdx)}
-                  onPointerUp={() => handleSlotPointerUp(slotIdx)}
-                  onPointerLeave={() => {
-                    if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
-                    setHoldingSlot(null);
-                  }}
-                  className={`rounded-xl py-2.5 px-1 text-center border transition ${
-                    isHolding
-                      ? 'bg-harmony text-foreground scale-[0.97]'
-                      : 'bg-secondary border-light/10 hover:bg-accent'
-                  }`}
-                >
-                  <span className="font-black text-[15px] block">{i + 1}</span>
-                  <span className="text-[11px] leading-tight block truncate text-foreground/70">
-                    {saved
-                      ? `${saved.cfg.key} • ${
-                          allScales.find((s) => s.id === saved.cfg.scale)?.label ?? saved.cfg.scale
-                        }`
-                      : t.emptySlot}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-
-        {/* 5. MIDI IN / OUT Bar */}
-        <section className="mt-3 rounded-2xl bg-card border border-light/10 p-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-bold border ${
-                midiStatus === 'ok' || midiStatus === 'ready'
-                  ? 'bg-harmony/15 text-harmony-soft border-harmony/40'
-                  : 'bg-destructive/15 text-destructive-soft border-destructive/40'
-              }`}
-            >
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  midiStatus === 'ok' || midiStatus === 'ready' ? 'bg-harmony' : 'bg-destructive'
-                }`}
-              />
-              {midiStatus === 'ok'
-                ? t.midiConnected
-                : midiStatus === 'ready'
-                ? t.midiSupported
-                : midiStatus === 'checking'
-                ? t.midiChecking
-                : t.midiDisconnected}
-            </span>
-
-            <label className="flex-1 min-w-[160px] flex items-center gap-2 text-[13px] font-bold">
-              <Radio size={14} className="shrink-0 text-foreground/60" /> MIDI IN
-              <select
-                value={selectedInputId}
-                onChange={(e) => setSelectedInputId(e.target.value)}
-                className="flex-1 min-w-0 rounded-lg bg-background border border-light/15 px-2 py-2 font-bold text-[13px]"
-              >
-                {midiInputs.length === 0 && <option value="">{t.noMidiIn}</option>}
-                {midiInputs.map((inp) => (
-                  <option key={inp.id} value={inp.id}>
-                    {inp.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <label className="flex-1 min-w-[160px] flex items-center gap-2 text-[13px] font-bold">
-              <Activity size={14} className="shrink-0 text-foreground/60" /> MIDI OUT
-              <select
-                value={selectedOutputId}
-                onChange={(e) => setSelectedOutputId(e.target.value)}
-                className="flex-1 min-w-0 rounded-lg bg-background border border-light/15 px-2 py-2 font-bold text-[13px]"
-              >
-                <option value="">{t.noMidiOutSynth}</option>
-                {midiOutputs.map((out) => (
-                  <option key={out.id} value={out.id}>
-                    {out.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <button
-              type="button"
-              onClick={() => void connectMidi()}
-              className="rounded-xl bg-primary hover:bg-primary-bright px-4 py-2 font-black text-[13px]"
-            >
-              {t.connect}
-            </button>
-          </div>
-          {midiMessage && <p className="mt-2 text-[13px] text-warning">{midiMessage}</p>}
-        </section>
-
-        {/* 6. Test Klavijatura C4 - H5 */}
-        <section className="mt-3 rounded-2xl bg-card border border-light/10 p-3">
-          <div className="flex justify-between flex-wrap gap-2 items-center">
-            <h2 className="font-bold text-[15px] flex gap-2 items-center">
-              <Keyboard size={18} className="text-harmony" /> {t.testKeyboard}
-            </h2>
-            <span className="text-[12px] text-foreground/50">
-              {t.testKeyboardHint}
-            </span>
-          </div>
-
-          <div className="mt-3 relative select-none touch-none" style={{ height: 112 }}>
-            <div className="absolute inset-0 flex gap-[2px]">
-              {testWhiteKeys.map((midi) => {
-                const tone = getTestKeyStyle(midi, true);
-                const releaseScreenKey = (pointerId: number) => {
-                  const held = screenPointerNotesRef.current.get(pointerId);
-                  if (held !== undefined) {
-                    screenPointerNotesRef.current.delete(pointerId);
-                    handleNoteOff(held.midi, 'screen', held.ch);
-                  } else if (
-                    activeNoteMapRef.current.get(`${settingsRef.current.midiChannel}:${midi}`)?.source === 'screen'
-                  ) {
-                    handleNoteOff(midi, 'screen', settingsRef.current.midiChannel);
-                  }
-                };
-                return (
-                  <button
-                    key={midi}
-                    type="button"
-                    aria-label={formatMidiNote(midi)}
-                    onPointerDown={(e) => {
-                      e.preventDefault();
-                      try {
-                        e.currentTarget.setPointerCapture?.(e.pointerId);
-                      } catch {
-                        // ignore
-                      }
-                      const ch = settingsRef.current.midiChannel;
-                      screenPointerNotesRef.current.set(e.pointerId, { midi, ch });
-                      handleNoteOn(midi, 100, 'screen', ch);
-                    }}
-                    onPointerUp={(e) => releaseScreenKey(e.pointerId)}
-                    onPointerCancel={(e) => releaseScreenKey(e.pointerId)}
-                    onLostPointerCapture={(e) => releaseScreenKey(e.pointerId)}
-                    onPointerLeave={(e) => {
-                      if (!e.currentTarget.hasPointerCapture?.(e.pointerId)) {
-                        const held = screenPointerNotesRef.current.get(e.pointerId);
-                        if (held !== undefined) {
-                          screenPointerNotesRef.current.delete(e.pointerId);
-                          handleNoteOff(held.midi, 'screen', held.ch);
-                        }
-                      }
-                    }}
-                    className={`flex-1 border border-key-border/40 rounded-b-lg flex items-end justify-center pb-1.5 text-[10px] font-bold ${tone}`}
-                  >
-                    {formatMidiNote(midi)}
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="absolute inset-0 pointer-events-none">
-              {testKeys
-                .filter((m) => [1, 3, 6, 8, 10].includes(pitchClass(m)))
-                .map((midi) => {
-                  const whitesBefore = testWhiteKeys.filter((wk) => wk < midi).length;
-                  const totalWhites = testWhiteKeys.length;
-                  const leftPct = (whitesBefore / totalWhites) * 100;
-                  const unitPct = (1 / totalWhites) * 100;
-                  const tone = getTestKeyStyle(midi, false);
-                  const releaseScreenKey = (pointerId: number) => {
-                    const held = screenPointerNotesRef.current.get(pointerId);
-                    if (held !== undefined) {
-                      screenPointerNotesRef.current.delete(pointerId);
-                      handleNoteOff(held.midi, 'screen', held.ch);
-                    } else if (
-                      activeNoteMapRef.current.get(`${settingsRef.current.midiChannel}:${midi}`)?.source === 'screen'
-                    ) {
-                      handleNoteOff(midi, 'screen', settingsRef.current.midiChannel);
-                    }
-                  };
-                  return (
-                    <button
-                      key={midi}
-                      type="button"
-                      aria-label={formatMidiNote(midi)}
-                      onPointerDown={(e) => {
-                        e.preventDefault();
-                        try {
-                          e.currentTarget.setPointerCapture?.(e.pointerId);
-                        } catch {
-                          // ignore
-                        }
-                        const ch = settingsRef.current.midiChannel;
-                        screenPointerNotesRef.current.set(e.pointerId, { midi, ch });
-                        handleNoteOn(midi, 100, 'screen', ch);
-                      }}
-                      onPointerUp={(e) => releaseScreenKey(e.pointerId)}
-                      onPointerCancel={(e) => releaseScreenKey(e.pointerId)}
-                      onLostPointerCapture={(e) => releaseScreenKey(e.pointerId)}
-                      onPointerLeave={(e) => {
-                        if (!e.currentTarget.hasPointerCapture?.(e.pointerId)) {
-                          const held = screenPointerNotesRef.current.get(e.pointerId);
-                          if (held !== undefined) {
-                            screenPointerNotesRef.current.delete(e.pointerId);
-                            handleNoteOff(held.midi, 'screen', held.ch);
-                          }
-                        }
-                      }}
-                      className={`pointer-events-auto absolute top-0 rounded-b-md border border-key-border text-[9px] font-bold flex items-start justify-center pt-1.5 ${tone}`}
-                      style={{
-                        left: `calc(${leftPct}% - ${unitPct * 0.32}%)`,
-                        width: `${unitPct * 0.64}%`,
-                        height: '62%',
-                        zIndex: 2,
-                      }}
-                    >
-                      {formatMidiNote(midi)}
-                    </button>
-                  );
-                })}
-            </div>
-          </div>
-
-          <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[12px] text-foreground/60">
-            <span>
-              <i className="inline-block w-3 h-3 bg-scale-light align-middle mr-1 rounded-sm" />{' '}
-              {t.inScale}
-            </span>
-            <span>
-              <i className="inline-block w-3 h-3 bg-destructive align-middle mr-1 rounded-sm" />{' '}
-              {t.playedNote}
-            </span>
-            <span>
-              <i className="inline-block w-3 h-3 bg-harmony align-middle mr-1 rounded-sm" />{' '}
-              {t.harmonyNote}
-            </span>
-          </div>
-        </section>
-
-        <footer className="mt-3 flex flex-wrap justify-between gap-2 text-[12px] text-foreground/40 pb-2">
-          <span>Coceski TERCA MIDI • Windows &amp; Android</span>
-          <span>Web MIDI + Web Audio</span>
-        </footer>
+        </main>
       </div>
 
-      {/* Simplified Postavki / Edit Modal */}
+      {/* Podesuvanje / Edit Modal (contains all hidden options & advanced controls) */}
       {editOpen && (
         <div
-          className="fixed inset-0 overflow-y-auto pt-[max(1rem,var(--safe-area-inset-top))] pb-6 bg-overlay/70 z-50"
+          className="fixed inset-0 overflow-y-auto pt-[max(1rem,var(--safe-area-inset-top))] pb-6 bg-overlay/75 z-50"
           role="dialog"
           aria-modal="true"
           aria-label={t.settings}
         >
           <div className="min-h-full flex items-start sm:items-center justify-center p-2 sm:p-4">
-            <div className="w-full max-w-[760px] rounded-3xl bg-card border border-light/15 p-4 sm:p-5 shadow-2xl">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-[22px] font-black">{t.settings}</h2>
-                <button
-                  type="button"
-                  onClick={() => setEditOpen(false)}
-                  className="rounded-xl bg-primary hover:bg-primary-bright px-5 py-2.5 font-black text-[15px]"
-                >
-                  {t.back}
-                </button>
+            <div className="w-full max-w-[880px] rounded-3xl bg-card border border-light/15 p-4 sm:p-5 shadow-2xl">
+              {/* Modal Top Bar: Branding, Language, Help, Back */}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-3">
+                  <img
+                    src="./icon.png"
+                    alt="COCESKI-TERCA-MIDI"
+                    className="w-11 h-11 rounded-xl bg-black object-cover shrink-0 border border-light/15"
+                  />
+                  <div>
+                    <h2 className="text-[20px] sm:text-[22px] font-black leading-tight">
+                      {t.settings}
+                    </h2>
+                    <p className="text-[13px] tracking-[0.16em] text-foreground/65 font-bold">
+                      COCESKI-TERCA-MIDI
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  <div
+                    role="group"
+                    aria-label="Language"
+                    className="inline-flex items-center rounded-lg border border-light/15 bg-secondary/70 overflow-hidden"
+                  >
+                    {(['mk', 'sr', 'en'] as const).map((code) => (
+                      <button
+                        key={code}
+                        type="button"
+                        onClick={() => setLang(code)}
+                        aria-pressed={lang === code}
+                        className={`px-2.5 py-1.5 text-[11px] font-black uppercase tracking-wider transition ${
+                          lang === code
+                            ? 'bg-primary text-foreground'
+                            : 'text-foreground/65 hover:text-foreground hover:bg-accent'
+                        }`}
+                      >
+                        {code === 'sr' ? 'SRB' : code.toUpperCase()}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setGuideOpen((o) => !o)}
+                    className="rounded-xl bg-secondary hover:bg-accent border border-light/15 px-3 py-2 text-[12px] font-bold text-foreground/80 inline-flex items-center gap-1.5"
+                  >
+                    <BookOpen size={14} /> {t.help}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setEditOpen(false)}
+                    className="rounded-xl bg-primary hover:bg-primary-bright px-5 py-2 font-black text-[14px]"
+                  >
+                    {t.back}
+                  </button>
+                </div>
               </div>
+
+              {/* Quick Help */}
+              {guideOpen && (
+                <section className="mt-3 rounded-2xl border border-light/10 bg-background p-4 text-[14px] leading-relaxed">
+                  <div className="flex justify-between gap-2">
+                    <h3 className="text-[16px] font-bold">{t.helpTitle}</h3>
+                    <button type="button" onClick={() => setGuideOpen(false)} aria-label={t.close}>
+                      <X size={18} />
+                    </button>
+                  </div>
+                  <ol className="mt-2 list-decimal pl-5 space-y-1 text-foreground/80">
+                    <li>{t.helpStep1}</li>
+                    <li>{t.helpStep2}</li>
+                    <li>{t.helpStep3}</li>
+                  </ol>
+                </section>
+              )}
+
+              {/* MIDI IN / OUT & Live Routing Status */}
+              <section className="mt-4 rounded-2xl bg-background border border-light/10 p-3 sm:p-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-bold border ${
+                      midiStatus === 'ok' || midiStatus === 'ready'
+                        ? 'bg-harmony/15 text-harmony-soft border-harmony/40'
+                        : 'bg-destructive/15 text-destructive-soft border-destructive/40'
+                    }`}
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        midiStatus === 'ok' || midiStatus === 'ready'
+                          ? 'bg-harmony'
+                          : 'bg-destructive'
+                      }`}
+                    />
+                    {midiStatus === 'ok'
+                      ? t.midiConnected
+                      : midiStatus === 'ready'
+                      ? t.midiSupported
+                      : midiStatus === 'checking'
+                      ? t.midiChecking
+                      : t.midiDisconnected}
+                  </span>
+
+                  <label className="flex-1 min-w-[160px] flex items-center gap-2 text-[13px] font-bold">
+                    <Radio size={14} className="shrink-0 text-foreground/60" /> MIDI IN
+                    <select
+                      value={selectedInputId}
+                      onChange={(e) => setSelectedInputId(e.target.value)}
+                      className="flex-1 min-w-0 rounded-lg bg-card border border-light/15 px-2 py-2 font-bold text-[13px]"
+                    >
+                      {midiInputs.length === 0 && <option value="">{t.noMidiIn}</option>}
+                      {midiInputs.map((inp) => (
+                        <option key={inp.id} value={inp.id}>
+                          {inp.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="flex-1 min-w-[160px] flex items-center gap-2 text-[13px] font-bold">
+                    <Activity size={14} className="shrink-0 text-foreground/60" /> MIDI OUT
+                    <select
+                      value={selectedOutputId}
+                      onChange={(e) => setSelectedOutputId(e.target.value)}
+                      className="flex-1 min-w-0 rounded-lg bg-card border border-light/15 px-2 py-2 font-bold text-[13px]"
+                    >
+                      <option value="">{t.noMidiOutSynth}</option>
+                      {midiOutputs.map((out) => (
+                        <option key={out.id} value={out.id}>
+                          {out.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={() => void connectMidi()}
+                    className="rounded-xl bg-primary hover:bg-primary-bright px-4 py-2 font-black text-[13px]"
+                  >
+                    {t.connect}
+                  </button>
+                </div>
+                {midiMessage && <p className="mt-2 text-[13px] text-warning">{midiMessage}</p>}
+
+                {/* Live Routing & Playing Status */}
+                <div className="mt-3 pt-3 border-t border-light/10 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-[13px] font-black text-harmony-soft flex items-center gap-2 flex-wrap">
+                      <span>{tercaStatusText}</span>
+                      <button
+                        type="button"
+                        onClick={() => setHarmonyOn((h) => !h)}
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-black border ${
+                          harmonyOn
+                            ? 'bg-harmony/20 text-harmony-soft border-harmony/45'
+                            : 'bg-secondary text-foreground/60 border-light/15'
+                        }`}
+                      >
+                        {harmonyOn ? t.harmonyOn : t.harmonyOff}
+                      </button>
+                      {!effectiveSynthOn && (
+                        <span className="rounded-md bg-secondary border border-light/10 px-2 py-0.5 text-[11px] font-bold text-foreground/75">
+                          {t.webAudioOffBadge}
+                        </span>
+                      )}
+                    </p>
+                    <p className="mt-1 text-[17px] font-black">
+                      {lastPlayed == null ? (
+                        <>
+                          {t.playing}: <span className="text-foreground/40">—</span>
+                        </>
+                      ) : (
+                        <>
+                          {t.playing}:{' '}
+                          <span className="text-foreground">{formatMidiNote(lastPlayed)}</span>
+                          {lastHarm != null ? (
+                            <>
+                              {' + '}
+                              <span className="text-harmony">{formatMidiNote(lastHarm)}</span>{' '}
+                              <span className="text-foreground/55 font-bold text-[13px]">
+                                ({lastHarm - lastPlayed > 0 ? `+${lastHarm - lastPlayed}` : lastHarm - lastPlayed}) •{' '}
+                                {activeScale?.intervals && intervalId !== 'dvojna'
+                                  ? activeScale.label
+                                  : activeInterval.id === 'terca-gorna'
+                                  ? t.intervalUp
+                                  : activeInterval.id === 'terca-dolna'
+                                  ? t.intervalDown
+                                  : t.intervalDouble}
+                              </span>
+                            </>
+                          ) : (
+                            <span className="ml-2 text-foreground/45 font-bold text-[13px]">
+                              — {t.noHarmony}
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </p>
+                  </div>
+
+                  <div className="text-right">
+                    <p className="text-[12px] text-foreground/55">
+                      {latencyMs != null ? `${latencyMs} ms • ` : ''}
+                      {t.held}:{' '}
+                      {heldNotes.length ? heldNotes.map((n) => formatMidiNote(n)).join(', ') : '—'}
+                    </p>
+                    <p className="mt-0.5 text-[11px] mono text-foreground/55">
+                      {lastMidiEvent || 'IN — -> OUT —'}
+                    </p>
+                  </div>
+                </div>
+              </section>
+
+              {/* Skali, Custom Creator & Interval Direction */}
+              <section className="mt-4 rounded-2xl bg-background border border-light/10 p-3 sm:p-4">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="text-[16px] font-black flex items-center gap-2">
+                    <Music size={17} className="text-harmony" /> {t.scales}:{' '}
+                    <span className="text-harmony">
+                      {activeScale ? activeScale.label : t.addScalePlaceholder}
+                    </span>
+                  </h3>
+
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={handleRestoreAllBuiltins}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-secondary hover:bg-accent border border-light/15 px-3 py-2 text-[12px] font-black text-foreground/85"
+                    >
+                      <RotateCcw size={14} /> {t.restoreBuiltins}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={openNewScaleCreator}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-primary hover:bg-primary-bright px-3.5 py-2 text-[13px] font-black text-foreground"
+                    >
+                      <Plus size={15} />{' '}
+                      {scaleCreatorOpen && !editingScaleRecordId ? t.closeCreator : t.createScale}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="mt-3 rounded-xl border border-light/10 bg-card/40 p-2.5">
+                  {allScales.length === 0 ? (
+                    <div className="py-4 flex flex-col items-center justify-center text-center gap-2.5">
+                      <p className="text-[14px] font-bold text-foreground/65">
+                        {t.emptyScalesPrompt}
+                      </p>
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleRestoreAllBuiltins}
+                          className="inline-flex items-center gap-2 rounded-xl bg-secondary hover:bg-accent border border-light/15 px-4 py-2 text-[13px] font-black text-foreground"
+                        >
+                          <RotateCcw size={15} /> {t.restoreBuiltins}
+                        </button>
+                        {!scaleCreatorOpen && (
+                          <button
+                            type="button"
+                            onClick={openNewScaleCreator}
+                            className="inline-flex items-center gap-2 rounded-xl bg-harmony hover:bg-harmony-dark px-4 py-2 text-[13px] font-black text-foreground"
+                          >
+                            <Plus size={15} /> {t.createFirstScale}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
+                      {allScales.map((s) => {
+                        const active = scaleId === s.id && !(scaleCreatorOpen && livePreviewCustom);
+                        const editingThis =
+                          scaleCreatorOpen && editingScaleRecordId === s.recordId;
+                        const isBuiltin = BUILTIN_PRESETS.some((p) => p.id === s.id);
+                        const isBuiltinEdited = isBuiltin && Boolean(builtinOverrides[s.id]);
+                        return (
+                          <div
+                            key={s.id}
+                            className={`rounded-xl border flex items-center transition ${
+                              editingThis
+                                ? 'bg-primary/25 text-foreground border-primary-bright'
+                                : active
+                                ? 'bg-harmony text-foreground border-light shadow-glow'
+                                : 'bg-secondary text-foreground/90 border-light/10 hover:bg-accent'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setScaleId(s.id);
+                                if (s.intervals && intervalId === 'terca-dolna') {
+                                  setIntervalId('terca-gorna');
+                                }
+                              }}
+                              className="flex-1 py-2.5 px-3 text-left min-w-0"
+                            >
+                              <span className="font-black text-[14px] block truncate">
+                                {s.label}
+                              </span>
+                              <span
+                                className={`text-[11px] font-semibold block ${
+                                  active ? 'text-foreground/85' : 'text-foreground/50'
+                                }`}
+                              >
+                                {s.intervals
+                                  ? t.correctionLabel
+                                  : `${s.note} • ${s.pattern.length} ${t.tonesUnit}`}
+                              </span>
+                            </button>
+
+                            {s.custom && (
+                              <div className="flex items-center gap-0.5 mr-1.5 shrink-0">
+                                {isBuiltinEdited && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleResetBuiltinPreset(s.id)}
+                                    aria-label={`${t.resetLabel} ${s.label}`}
+                                    title={t.resetLabel}
+                                    className="rounded-lg px-1.5 py-1 text-[11px] font-black text-foreground/85 hover:bg-accent inline-flex items-center gap-0.5"
+                                  >
+                                    <RotateCcw size={13} /> {t.resetLabel}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => openEditCustomScale(s)}
+                                  aria-label={`${t.editIntervalsTitle} ${s.label}`}
+                                  title={t.editIntervalsTitle}
+                                  className="rounded-lg p-1.5 text-foreground/75 hover:bg-primary hover:text-foreground"
+                                >
+                                  <Pencil size={14} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteCustomScale(s.recordId)}
+                                  aria-label={`${t.deleteLabel} ${s.label}`}
+                                  title={t.deleteLabel}
+                                  className="rounded-lg p-1.5 text-foreground/75 hover:bg-destructive hover:text-foreground"
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Custom Scale Creator */}
+                {scaleCreatorOpen && (
+                  <div className="mt-3 rounded-xl border border-primary/50 bg-card p-3 sm:p-4">
+                    <div className="flex flex-wrap items-end justify-between gap-3">
+                      <label className="flex-1 min-w-[200px] text-[13px] font-bold">
+                        {editingScaleRecordId ? t.editScaleName : t.newScaleName}
+                        <input
+                          value={newScaleName}
+                          onChange={(e) => setNewScaleName(e.target.value)}
+                          placeholder={t.scaleNamePlaceholder}
+                          className="mt-1 w-full rounded-xl bg-background border border-light/15 px-3 py-2.5 font-bold text-[15px]"
+                        />
+                      </label>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {editingScaleRecordId &&
+                          BUILTIN_PRESETS.some((p) => p.id === editingScaleRecordId) && (
+                            <button
+                              type="button"
+                              onClick={() => handleResetBuiltinPreset(editingScaleRecordId)}
+                              className="inline-flex items-center gap-1.5 rounded-xl bg-secondary hover:bg-accent border border-light/15 px-3.5 py-2.5 text-[13px] font-black text-foreground"
+                            >
+                              <RotateCcw size={15} /> {t.resetLabel}
+                            </button>
+                          )}
+                        <button
+                          type="button"
+                          onClick={handleSaveCustomScale}
+                          className="inline-flex items-center gap-2 rounded-xl bg-harmony hover:bg-harmony-dark px-5 py-2.5 text-[14px] font-black text-foreground"
+                        >
+                          <Save size={16} />{' '}
+                          {editingScaleRecordId ? t.saveChanges : t.saveScale}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setScaleCreatorOpen(false);
+                            setEditingScaleRecordId(null);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-xl bg-secondary hover:bg-accent border border-light/15 px-3.5 py-2.5 text-[13px] font-bold"
+                        >
+                          <X size={15} /> {t.cancel}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[12px] font-bold text-foreground/60 mr-1">
+                          {t.startFrom}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => applyCreatorPreset('major-up')}
+                          className="rounded-lg bg-secondary hover:bg-accent border border-light/10 px-2.5 py-1 text-[12px] font-bold"
+                        >
+                          {t.majorUp}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyCreatorPreset('major-down')}
+                          className="rounded-lg bg-secondary hover:bg-accent border border-light/10 px-2.5 py-1 text-[12px] font-bold"
+                        >
+                          {t.majorDown}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyCreatorPreset('minor-up')}
+                          className="rounded-lg bg-secondary hover:bg-accent border border-light/10 px-2.5 py-1 text-[12px] font-bold"
+                        >
+                          {t.minorUp}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyCreatorPreset('minor-down')}
+                          className="rounded-lg bg-secondary hover:bg-accent border border-light/10 px-2.5 py-1 text-[12px] font-bold"
+                        >
+                          {t.minorDown}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyCreatorPreset('zero')}
+                          className="rounded-lg bg-secondary hover:bg-accent border border-light/10 px-2.5 py-1 text-[12px] font-bold inline-flex items-center gap-1"
+                        >
+                          <RotateCcw size={12} /> {t.zeroReset}
+                        </button>
+                      </div>
+
+                      <label className="inline-flex items-center gap-2 text-[12px] font-bold text-harmony-soft cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={livePreviewCustom}
+                          onChange={(e) => setLivePreviewCustom(e.target.checked)}
+                          className="w-4 h-4 accent-harmony"
+                        />
+                        {t.liveTestLabel}
+                      </label>
+                    </div>
+
+                    <p className="mt-2.5 text-[12px] text-foreground/65">
+                      {t.creatorHintPre} <b className="text-foreground">-</b> &amp;{' '}
+                      <b className="text-foreground">+</b> {t.creatorHintMid} <b>0</b>{' '}
+                      {t.creatorHintPost}
+                    </p>
+
+                    <div className="mt-2.5 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2">
+                      {Array.from({ length: 12 }, (_, idx) => {
+                        const rootPc = KEY_TO_PC[keyName] ?? 0;
+                        const notePc = (rootPc + idx) % 12;
+                        const noteLabel = KEY_NAMES[notePc];
+                        const offset = newScaleIntervals[idx] ?? 0;
+                        const targetPc = ((notePc + offset) % 12 + 12) % 12;
+                        const targetLabel = KEY_NAMES[targetPc];
+                        const isCurrentlyHeld = heldNotes.some((n) => pitchClass(n) === notePc);
+                        const isLastPlayedTone =
+                          lastPlayed != null && pitchClass(lastPlayed) === notePc;
+
+                        return (
+                          <div
+                            key={idx}
+                            className={`rounded-xl border p-2 transition ${
+                              isCurrentlyHeld || isLastPlayedTone
+                                ? 'bg-destructive/15 border-destructive-bright'
+                                : offset > 0
+                                ? 'bg-background border-harmony/45'
+                                : offset < 0
+                                ? 'bg-background border-primary/50'
+                                : 'bg-background/60 border-light/10'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="font-black text-[15px]">
+                                {noteLabel}
+                                {idx === 0 && (
+                                  <span className="ml-1 text-[10px] font-bold text-primary-bright">
+                                    {t.rootShort}
+                                  </span>
+                                )}
+                              </span>
+                              <span
+                                className={`mono text-[11px] font-bold ${
+                                  offset > 0
+                                    ? 'text-harmony'
+                                    : offset < 0
+                                    ? 'text-primary-bright'
+                                    : 'text-foreground/40'
+                                }`}
+                              >
+                                {offset === 0 ? t.offShort : `→ ${targetLabel}`}
+                              </span>
+                            </div>
+
+                            <div className="mt-2 flex items-center justify-between gap-1">
+                              <button
+                                type="button"
+                                onClick={() => adjustDraftInterval(idx, -1)}
+                                aria-label={`-1 ${noteLabel}`}
+                                className="w-8 h-8 rounded-lg bg-secondary hover:bg-accent border border-light/15 grid place-items-center active:scale-95"
+                              >
+                                <Minus size={14} />
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => setDraftIntervalZero(idx)}
+                                title={t.clickResetZero}
+                                className={`mono flex-1 py-1 rounded-md text-center font-black text-[15px] ${
+                                  offset > 0
+                                    ? 'text-harmony'
+                                    : offset < 0
+                                    ? 'text-primary-bright'
+                                    : 'text-foreground/40'
+                                }`}
+                              >
+                                {offset > 0 ? `+${offset}` : offset}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => adjustDraftInterval(idx, 1)}
+                                aria-label={`+1 ${noteLabel}`}
+                                className="w-8 h-8 rounded-lg bg-secondary hover:bg-accent border border-light/15 grid place-items-center active:scale-95"
+                              >
+                                <Plus size={14} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Interval Mode Buttons */}
+                {activeScale && (
+                  activeScale.intervals ? (
+                    <div className="mt-3 pt-3 border-t border-light/10 grid grid-cols-2 sm:grid-cols-3 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setIntervalId('terca-gorna')}
+                        className={`rounded-xl py-2.5 px-3 text-center font-black text-[13px] border transition ${
+                          intervalId !== 'dvojna'
+                            ? 'bg-primary text-foreground border-primary-bright'
+                            : 'bg-secondary text-foreground/85 border-light/10 hover:bg-accent'
+                        }`}
+                      >
+                        {t.customOrderBtn}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIntervalId('dvojna')}
+                        className={`rounded-xl py-2.5 px-3 text-center font-black text-[13px] border transition ${
+                          intervalId === 'dvojna'
+                            ? 'bg-primary text-foreground border-primary-bright'
+                            : 'bg-secondary text-foreground/85 border-light/10 hover:bg-accent'
+                        }`}
+                      >
+                        {t.doubleCustomBtn}
+                      </button>
+                      {activeScale.custom && activeScale.recordId && (
+                        <button
+                          type="button"
+                          onClick={() => openEditCustomScale(activeScale)}
+                          className="col-span-2 sm:col-span-1 rounded-xl py-2.5 px-3 text-center font-black text-[13px] bg-secondary hover:bg-accent border border-light/15 inline-flex items-center justify-center gap-1.5"
+                        >
+                          <Pencil size={14} /> {t.editIntervalsBtn}
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="mt-3 pt-3 border-t border-light/10 grid grid-cols-3 gap-2">
+                      {allIntervals.map((iv) => {
+                        const active = intervalId === iv.id;
+                        const label =
+                          iv.id === 'terca-gorna'
+                            ? t.intervalUp
+                            : iv.id === 'terca-dolna'
+                            ? t.intervalDown
+                            : t.intervalDouble;
+                        return (
+                          <button
+                            key={iv.id}
+                            type="button"
+                            onClick={() => setIntervalId(iv.id)}
+                            className={`rounded-xl py-2.5 px-2 text-center font-black text-[14px] border transition ${
+                              active
+                                ? 'bg-primary text-foreground border-primary-bright'
+                                : 'bg-secondary text-foreground/85 border-light/10 hover:bg-accent'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )
+                )}
+              </section>
 
               {/* MIDI Kanali & Opcii */}
               <section className="mt-4 rounded-2xl border border-light/10 bg-background p-4">
@@ -4161,7 +4194,24 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => setSameInstrument((v) => !v)}
+                  onClick={() => {
+                    const nextSame = !sameInstrument;
+                    setSameInstrument(nextSame);
+                    const isDefault123 =
+                      outputChannels[0] &&
+                      outputChannels[1] &&
+                      outputChannels[2] &&
+                      outputChannels.slice(3).every((v) => !v);
+                    if (!nextSame && !hasEditedOutputChannelsRef.current && isDefault123) {
+                      setOutputChannels(
+                        Array.from({ length: 16 }, (_, i) => i === harmonyChannel)
+                      );
+                    } else if (nextSame && !outputChannels[midiChannel]) {
+                      setOutputChannels((prev) =>
+                        prev.map((v, i) => (i === midiChannel ? true : v))
+                      );
+                    }
+                  }}
                   aria-pressed={sameInstrument}
                   className={`${sameInstrument ? 'mb-1.5' : 'mb-3'} w-full rounded-xl border px-4 py-3 text-left font-black text-[14px] flex items-center justify-between gap-2 transition ${
                     sameInstrument
@@ -4191,7 +4241,13 @@ export default function App() {
                     </span>
                     <select
                       value={midiChannel}
-                      onChange={(e) => setMidiChannel(Number(e.target.value))}
+                      onChange={(e) => {
+                        const nextIn = Number(e.target.value);
+                        setMidiChannel(nextIn);
+                        setListenChannels((prev) =>
+                          prev[nextIn] ? prev : prev.map((v, i) => (i === nextIn ? true : v))
+                        );
+                      }}
                       className="mt-1 w-full rounded-lg bg-secondary border border-light/10 px-3 py-2 font-bold"
                     >
                       {Array.from({ length: 16 }, (_, idx) => (
@@ -4210,7 +4266,12 @@ export default function App() {
                     <select
                       value={effectiveHarmonyChannel}
                       disabled={sameInstrument}
-                      onChange={(e) => setHarmonyChannel(Number(e.target.value))}
+                      onChange={(e) => {
+                        const nextOut = Number(e.target.value);
+                        hasEditedOutputChannelsRef.current = true;
+                        setHarmonyChannel(nextOut);
+                        setOutputChannels(Array.from({ length: 16 }, (_, i) => i === nextOut));
+                      }}
                       className="mt-1 w-full rounded-lg bg-secondary border border-light/10 px-3 py-2 font-bold disabled:opacity-60"
                     >
                       {Array.from({ length: 16 }, (_, idx) => (
@@ -4300,11 +4361,20 @@ export default function App() {
                           <input
                             type="checkbox"
                             checked={checked}
-                            onChange={() =>
-                              setOutputChannels((prev) =>
-                                prev.map((v, i) => (i === idx ? !v : v))
-                              )
-                            }
+                            onChange={() => {
+                              hasEditedOutputChannelsRef.current = true;
+                              setOutputChannels((prev) => {
+                                const next = prev.map((v, i) => (i === idx ? !v : v));
+                                const firstActive = next.findIndex(Boolean);
+                                if (firstActive >= 0 && !next[harmonyChannel]) {
+                                  setHarmonyChannel(firstActive);
+                                }
+                                if (sameInstrument && firstActive >= 0 && !next[midiChannel]) {
+                                  setSameInstrument(false);
+                                }
+                                return next;
+                              });
+                            }}
                             className="w-3.5 h-3.5 accent-harmony"
                           />
                           {idx + 1}
@@ -4315,7 +4385,6 @@ export default function App() {
                 </div>
 
                 <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[14px] font-bold">
-
                   <label className="flex items-center gap-2">
                     <input
                       type="checkbox"
@@ -4336,15 +4405,14 @@ export default function App() {
                     {t.sameVelocityLabel}
                   </label>
 
-                  <label className={`flex items-center gap-2 ${hasMidiOut ? 'opacity-60' : ''}`}>
+                  <label className="flex items-center gap-2 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={effectiveSynthOn}
-                      disabled={hasMidiOut}
                       onChange={(e) => setSynthOn(e.target.checked)}
                       className="w-4 h-4"
                     />
-                    {hasMidiOut ? t.synthDisabledByMidiOut : t.synthEnabledWithoutMidiOut}
+                    {effectiveSynthOn ? t.synthEnabledWithoutMidiOut : t.synthDisabledByMidiOut}
                   </label>
                 </div>
 
@@ -4374,9 +4442,14 @@ export default function App() {
 
               {/* Preset strani - Strana 1-4 */}
               <section className="mt-4 rounded-2xl border border-light/10 bg-background p-4">
-                <h3 className="font-black text-[16px] flex gap-2 items-center">
-                  <Save size={16} className="text-warning" /> {t.presetPagesTitle}
-                </h3>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="font-black text-[16px] flex gap-2 items-center">
+                    <Save size={16} className="text-warning" /> {t.presetPagesTitle}
+                  </h3>
+                  <span className="text-[11px] text-foreground/45 font-semibold">
+                    {t.quickSlotsHint}
+                  </span>
+                </div>
 
                 <div className="mt-3 grid grid-cols-4 gap-2">
                   {[1, 2, 3, 4].map((p) => (
@@ -4393,6 +4466,41 @@ export default function App() {
                       {t.page} {p}
                     </button>
                   ))}
+                </div>
+
+                <div className="mt-3 grid grid-cols-4 gap-2">
+                  {[0, 1, 2, 3].map((i) => {
+                    const slotIdx = (editPage - 1) * 4 + i;
+                    const saved = savedSlots[slotIdx];
+                    const isHolding = holdingSlot === slotIdx;
+                    return (
+                      <button
+                        key={slotIdx}
+                        type="button"
+                        onPointerDown={() => handleSlotPointerDown(slotIdx)}
+                        onPointerUp={() => handleSlotPointerUp(slotIdx)}
+                        onPointerLeave={() => {
+                          if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+                          setHoldingSlot(null);
+                        }}
+                        className={`rounded-xl py-2 px-1 text-center border transition ${
+                          isHolding
+                            ? 'bg-harmony text-foreground scale-[0.97]'
+                            : 'bg-secondary border-light/10 hover:bg-accent'
+                        }`}
+                      >
+                        <span className="font-black text-[14px] block">{i + 1}</span>
+                        <span className="text-[11px] leading-tight block truncate text-foreground/70">
+                          {saved
+                            ? `${saved.cfg.key} • ${
+                                allScales.find((s) => s.id === saved.cfg.scale)?.label ??
+                                saved.cfg.scale
+                              }`
+                            : t.emptySlot}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
 
                 <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -4442,6 +4550,148 @@ export default function App() {
                       </div>
                     );
                   })}
+                </div>
+              </section>
+
+              {/* Test Klavijatura C4 - H5 */}
+              <section className="mt-4 rounded-2xl bg-background border border-light/10 p-3 sm:p-4">
+                <div className="flex justify-between flex-wrap gap-2 items-center">
+                  <h3 className="font-black text-[15px] flex gap-2 items-center">
+                    <Keyboard size={18} className="text-harmony" /> {t.testKeyboard}
+                  </h3>
+                  <span className="text-[12px] text-foreground/50">{t.testKeyboardHint}</span>
+                </div>
+
+                <div className="mt-3 relative select-none touch-none" style={{ height: 112 }}>
+                  <div className="absolute inset-0 flex gap-[2px]">
+                    {testWhiteKeys.map((midi) => {
+                      const tone = getTestKeyStyle(midi, true);
+                      const releaseScreenKey = (pointerId: number) => {
+                        const held = screenPointerNotesRef.current.get(pointerId);
+                        if (held !== undefined) {
+                          screenPointerNotesRef.current.delete(pointerId);
+                          handleNoteOff(held.midi, 'screen', held.ch);
+                        } else if (
+                          activeNoteMapRef.current.get(`${settingsRef.current.midiChannel}:${midi}`)
+                            ?.source === 'screen'
+                        ) {
+                          handleNoteOff(midi, 'screen', settingsRef.current.midiChannel);
+                        }
+                      };
+                      return (
+                        <button
+                          key={midi}
+                          type="button"
+                          aria-label={formatMidiNote(midi)}
+                          onPointerDown={(e) => {
+                            e.preventDefault();
+                            try {
+                              e.currentTarget.setPointerCapture?.(e.pointerId);
+                            } catch {
+                              // ignore
+                            }
+                            const ch = settingsRef.current.midiChannel;
+                            screenPointerNotesRef.current.set(e.pointerId, { midi, ch });
+                            handleNoteOn(midi, 100, 'screen', ch);
+                          }}
+                          onPointerUp={(e) => releaseScreenKey(e.pointerId)}
+                          onPointerCancel={(e) => releaseScreenKey(e.pointerId)}
+                          onLostPointerCapture={(e) => releaseScreenKey(e.pointerId)}
+                          onPointerLeave={(e) => {
+                            if (!e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                              const held = screenPointerNotesRef.current.get(e.pointerId);
+                              if (held !== undefined) {
+                                screenPointerNotesRef.current.delete(e.pointerId);
+                                handleNoteOff(held.midi, 'screen', held.ch);
+                              }
+                            }
+                          }}
+                          className={`flex-1 border border-key-border/40 rounded-b-lg flex items-end justify-center pb-1.5 text-[10px] font-bold ${tone}`}
+                        >
+                          {formatMidiNote(midi)}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="absolute inset-0 pointer-events-none">
+                    {testKeys
+                      .filter((m) => [1, 3, 6, 8, 10].includes(pitchClass(m)))
+                      .map((midi) => {
+                        const whitesBefore = testWhiteKeys.filter((wk) => wk < midi).length;
+                        const totalWhites = testWhiteKeys.length;
+                        const leftPct = (whitesBefore / totalWhites) * 100;
+                        const unitPct = (1 / totalWhites) * 100;
+                        const tone = getTestKeyStyle(midi, false);
+                        const releaseScreenKey = (pointerId: number) => {
+                          const held = screenPointerNotesRef.current.get(pointerId);
+                          if (held !== undefined) {
+                            screenPointerNotesRef.current.delete(pointerId);
+                            handleNoteOff(held.midi, 'screen', held.ch);
+                          } else if (
+                            activeNoteMapRef.current.get(
+                              `${settingsRef.current.midiChannel}:${midi}`
+                            )?.source === 'screen'
+                          ) {
+                            handleNoteOff(midi, 'screen', settingsRef.current.midiChannel);
+                          }
+                        };
+                        return (
+                          <button
+                            key={midi}
+                            type="button"
+                            aria-label={formatMidiNote(midi)}
+                            onPointerDown={(e) => {
+                              e.preventDefault();
+                              try {
+                                e.currentTarget.setPointerCapture?.(e.pointerId);
+                              } catch {
+                                // ignore
+                              }
+                              const ch = settingsRef.current.midiChannel;
+                              screenPointerNotesRef.current.set(e.pointerId, { midi, ch });
+                              handleNoteOn(midi, 100, 'screen', ch);
+                            }}
+                            onPointerUp={(e) => releaseScreenKey(e.pointerId)}
+                            onPointerCancel={(e) => releaseScreenKey(e.pointerId)}
+                            onLostPointerCapture={(e) => releaseScreenKey(e.pointerId)}
+                            onPointerLeave={(e) => {
+                              if (!e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                                const held = screenPointerNotesRef.current.get(e.pointerId);
+                                if (held !== undefined) {
+                                  screenPointerNotesRef.current.delete(e.pointerId);
+                                  handleNoteOff(held.midi, 'screen', held.ch);
+                                }
+                              }
+                            }}
+                            className={`pointer-events-auto absolute top-0 rounded-b-md border border-key-border text-[9px] font-bold flex items-start justify-center pt-1.5 ${tone}`}
+                            style={{
+                              left: `calc(${leftPct}% - ${unitPct * 0.32}%)`,
+                              width: `${unitPct * 0.64}%`,
+                              height: '62%',
+                              zIndex: 2,
+                            }}
+                          >
+                            {formatMidiNote(midi)}
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+
+                <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[12px] text-foreground/60">
+                  <span>
+                    <i className="inline-block w-3 h-3 bg-scale-light align-middle mr-1 rounded-sm" />{' '}
+                    {t.inScale}
+                  </span>
+                  <span>
+                    <i className="inline-block w-3 h-3 bg-destructive align-middle mr-1 rounded-sm" />{' '}
+                    {t.playedNote}
+                  </span>
+                  <span>
+                    <i className="inline-block w-3 h-3 bg-harmony align-middle mr-1 rounded-sm" />{' '}
+                    {t.harmonyNote}
+                  </span>
                 </div>
               </section>
 
@@ -4550,6 +4800,11 @@ export default function App() {
                   </div>
                 )}
               </section>
+
+              <footer className="mt-4 flex flex-wrap justify-between gap-2 text-[12px] text-foreground/40">
+                <span>Coceski TERCA MIDI • Windows &amp; Android</span>
+                <span>Web MIDI + Web Audio</span>
+              </footer>
 
               <button
                 type="button"
