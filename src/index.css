@@ -205,16 +205,82 @@ body {
 .perf-preset-btn {
   flex: 1 1 0%;
   min-width: 110px;
-  min-height: 54px;
+  min-height: 50px;
   font-size: 15px;
 }
 
-.perf-keyboard-row {
-  margin-top: 18px;
+.perf-channels-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.perf-channel-row {
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 16px;
+  gap: 8px;
+}
+
+.perf-channel-label {
+  flex-shrink: 0;
+  min-width: 82px;
+  font-size: 13px;
+  font-weight: 800;
+  color: rgba(255, 255, 255, 0.88);
+  white-space: nowrap;
+}
+
+.perf-channel-grid {
+  flex: 1 1 0%;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(16, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.perf-channel-btn {
+  min-width: 0;
+  height: 32px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 0.08s ease, background-color 0.1s ease;
+}
+
+.perf-channel-btn:active {
+  transform: scale(0.95);
+}
+
+.perf-channel-btn-active {
+  background: #eab308;
+  color: #000000;
+  border: 1px solid #fde047;
+  box-shadow: 0 1px 6px rgba(234, 179, 8, 0.35);
+}
+
+.perf-channel-btn-idle {
+  background: #1d1f24;
+  color: #9ca3af;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.perf-channel-btn-idle:hover {
+  background: #272a31;
+  color: #d1d5db;
+}
+
+.perf-keyboard-row {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 14px;
 }
 
 .perf-tonality-label {
@@ -228,7 +294,7 @@ body {
   min-width: 0;
   position: relative;
   user-select: none;
-  height: 104px;
+  height: 102px;
 }
 
 .perf-white-keys-track {
@@ -287,8 +353,32 @@ body {
     padding-right: 8px;
   }
 
+  .perf-channel-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+
+  .perf-channel-label {
+    min-width: 0;
+    width: 100%;
+    font-size: 12.5px;
+  }
+
+  .perf-channel-grid {
+    width: 100%;
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+    gap: 5px;
+  }
+
+  .perf-channel-btn {
+    height: 36px;
+    min-height: 36px;
+    font-size: 14px;
+  }
+
   .perf-keyboard-row {
-    margin-top: 2px;
+    margin-top: 10px;
     flex-direction: column;
     align-items: stretch;
     gap: 6px;
