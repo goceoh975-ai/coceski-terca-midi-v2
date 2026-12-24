@@ -642,6 +642,9 @@ public class MainActivity extends AppCompatActivity {
                         txBuf3[1] = 120; // All Sound Off
                         activeInputPort.send(txBuf3, 0, 3);
 
+                        txBuf3[1] = 121; // Reset All Controllers
+                        activeInputPort.send(txBuf3, 0, 3);
+
                         txBuf3[1] = 123; // All Notes Off
                         activeInputPort.send(txBuf3, 0, 3);
 

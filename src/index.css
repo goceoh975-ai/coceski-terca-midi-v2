@@ -168,3 +168,171 @@ body {
   cursor: pointer;
 }
 
+.perf-shell {
+  min-height: 100dvh;
+  background: #131417;
+  display: flex;
+  flex-direction: column;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.perf-center-wrap {
+  flex: 1 1 auto;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.perf-main {
+  width: 100%;
+  max-width: 950px;
+  margin: 0 auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.perf-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.perf-preset-btn {
+  flex: 1 1 0%;
+  min-width: 110px;
+  min-height: 54px;
+  font-size: 15px;
+}
+
+.perf-keyboard-row {
+  margin-top: 18px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 16px;
+}
+
+.perf-tonality-label {
+  flex-shrink: 0;
+  min-width: 114px;
+}
+
+.perf-piano {
+  flex: 1 1 0%;
+  width: 100%;
+  min-width: 0;
+  position: relative;
+  user-select: none;
+  height: 104px;
+}
+
+.perf-white-keys-track {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  width: 100%;
+  height: 100%;
+  gap: 3px;
+}
+
+.perf-white-key {
+  flex: 1 1 0%;
+  min-width: 0;
+  font-size: 15px;
+}
+
+.perf-controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 24px;
+}
+
+.perf-vol-wrap {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1 1 0%;
+  min-width: 240px;
+}
+
+@media (max-width: 600px) {
+  .perf-center-wrap {
+    justify-content: flex-start;
+  }
+
+  .perf-main {
+    gap: 8px;
+    padding: 8px;
+  }
+
+  .perf-presets {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .perf-preset-btn {
+    min-width: 0;
+    height: 42px;
+    min-height: 42px;
+    font-size: 13.5px;
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+
+  .perf-keyboard-row {
+    margin-top: 2px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .perf-tonality-label {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .perf-piano {
+    width: 100%;
+    flex: none;
+    height: 92px;
+  }
+
+  .perf-white-key {
+    flex: 1 1 0%;
+    min-width: 0;
+    font-size: 19px;
+  }
+
+  .perf-controls-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .perf-vol-wrap {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .perf-slider-box {
+    height: 40px;
+  }
+
+  .terca-green-slider::-webkit-slider-thumb {
+    width: 24px;
+    height: 24px;
+  }
+
+  .terca-green-slider::-moz-range-thumb {
+    width: 24px;
+    height: 24px;
+  }
+}

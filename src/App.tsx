@@ -146,7 +146,6 @@ const formatLogTime = (): string => {
 };
 
 const stopAndDisconnectVoice = (v: SynthVoice) => {
-  if (v.stopped) return;
   v.stopped = true;
   try {
     v.osc1.onended = null;
@@ -190,27 +189,11 @@ const harmonyGainCurve = (pct: number): number => {
   return Math.pow(t, 1.4);
 };
 
-const DEFAULT_LISTEN_CH1: boolean[] = Array.from({ length: 16 }, (_, i) => i === 0);
-const DEFAULT_OUTPUT_CH3: boolean[] = Array.from({ length: 16 }, (_, i) => i === 2);
+const pctToCc11 = (pct: number): number =>
+  Math.max(0, Math.min(127, Math.round((Math.max(0, Math.min(100, pct)) / 100) * 127)));
 
-const loadChannelMask = (storageKey: string, fallbackMask: boolean[]): boolean[] => {
-  try {
-    const raw = localStorage.getItem(storageKey);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (
-        Array.isArray(parsed) &&
-        parsed.length === 16 &&
-        parsed.every((v) => typeof v === 'boolean')
-      ) {
-        return parsed;
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return [...fallbackMask];
-};
+const formatHexByte = (byteVal: number): string =>
+  `0x${(byteVal & 0xff).toString(16).toUpperCase().padStart(2, '0')}`;
 
 export default function App() {
   const [lang, setLang] = useState<AppLang>(() => loadLang());
@@ -236,7 +219,6 @@ export default function App() {
   const [transpose, setTranspose] = useState<number>(0);
   const [octaveShift, setOctaveShift] = useState<number>(0);
   const [synthOn, setSynthOn] = useState<boolean>(true);
-  const [filterMidiChannel, setFilterMidiChannel] = useState<boolean>(true);
   const [midiThru, setMidiThru] = useState<boolean>(true);
   const [maxNotes, setMaxNotes] = useState<MaxNotesOption>(() => {
     try {
@@ -258,12 +240,6 @@ export default function App() {
     }
     return 'first';
   });
-  const [listenChannels, setListenChannels] = useState<boolean[]>(() =>
-    loadChannelMask('coceski-terca-listen-channels-v2', DEFAULT_LISTEN_CH1)
-  );
-  const [outputChannels, setOutputChannels] = useState<boolean[]>(() =>
-    loadChannelMask('coceski-terca-output-channels-v2', DEFAULT_OUTPUT_CH3)
-  );
 
   const [editOpen, setEditOpen] = useState<boolean>(false);
   const [guideOpen, setGuideOpen] = useState<boolean>(false);
@@ -378,21 +354,9 @@ export default function App() {
     return selectedOutputName;
   }, [selectedOutputName, t.builtinSynthShort]);
 
-  const activeOutputChList = useMemo(() => {
-    const list: number[] = [];
-    for (let i = 0; i < 16; i++) {
-      if (outputChannels[i]) list.push(i);
-    }
-    return list;
-  }, [outputChannels]);
-
   const tercaStatusText = sameInstrument
     ? `${t.sameInstStatusPrefix} (CH ${midiChannel + 1}) - ${targetInstrumentLabel}`
-    : `${t.separateChStatusPrefix} CH ${
-        activeOutputChList.length > 0
-          ? activeOutputChList.map((c) => c + 1).join(', ')
-          : effectiveHarmonyChannel + 1
-      } (${t.origShort} CH ${midiChannel + 1}) - ${targetInstrumentLabel}`;
+    : `${t.separateChStatusPrefix} CH ${effectiveHarmonyChannel + 1} (${t.origShort} CH ${midiChannel + 1}) - ${targetInstrumentLabel}`;
 
   const settingsRef = useRef<HarmonyEngineSettings>({
     keyName,
@@ -467,11 +431,7 @@ export default function App() {
   const selectedOutputRef = useRef<string>('');
   const androidSelectedInputRef = useRef<string>('');
   const androidSelectedOutputRef = useRef<string>('');
-  const filterMidiChannelRef = useRef<boolean>(true);
   const sameInstrumentRef = useRef<boolean>(sameInstrument);
-  const listenChannelsRef = useRef<boolean[]>(listenChannels);
-  const outputChannelsRef = useRef<boolean[]>(outputChannels);
-  const hasEditedOutputChannelsRef = useRef<boolean>(false);
   const recentHarmEchoUntilRef = useRef<Map<string, number>>(new Map());
   const recentCtrlEchoRef = useRef<Map<string, { val: number; at: number }>>(new Map());
   const midiThruRef = useRef<boolean>(true);
@@ -576,34 +536,12 @@ export default function App() {
   }, [notePriority]);
 
   useEffect(() => {
-    filterMidiChannelRef.current = filterMidiChannel;
-  }, [filterMidiChannel]);
-
-  useEffect(() => {
     sameInstrumentRef.current = sameInstrument;
   }, [sameInstrument]);
 
   useEffect(() => {
     midiThruRef.current = midiThru;
   }, [midiThru]);
-
-  useEffect(() => {
-    listenChannelsRef.current = listenChannels;
-    try {
-      localStorage.setItem('coceski-terca-listen-channels-v2', JSON.stringify(listenChannels));
-    } catch {
-      // ignore
-    }
-  }, [listenChannels]);
-
-  useEffect(() => {
-    outputChannelsRef.current = outputChannels;
-    try {
-      localStorage.setItem('coceski-terca-output-channels-v2', JSON.stringify(outputChannels));
-    } catch {
-      // ignore
-    }
-  }, [outputChannels]);
 
   useEffect(() => {
     selectedInputRef.current = selectedInputId;
@@ -624,6 +562,9 @@ export default function App() {
       if (selectedOutputId) {
         window.AndroidMidi.selectOutput(selectedOutputId);
       }
+    } else if (!window.AndroidMidi) {
+      activeMidiOutRef.current =
+        webMidiOutputsRef.current.find((o) => o.id === selectedOutputId) || null;
     }
   }, [selectedOutputId]);
 
@@ -833,8 +774,8 @@ export default function App() {
     }
   }, []);
 
-  const sendRawMidi = useCallback((bytes: number[]) => {
-    if (!bytes || bytes.length < 2) return;
+  const sendRawMidi = useCallback((bytes: number[]): number | null => {
+    if (!bytes || bytes.length < 2) return null;
     const b0 = (bytes[0] ?? 0) & 0xff;
     const b1 = (bytes[1] ?? 0) & 0x7f;
     const b2 = (bytes[2] ?? 0) & 0x7f;
@@ -853,7 +794,7 @@ export default function App() {
       } catch {
         // ignore
       }
-      return;
+      return b0;
     }
     if (window.AndroidMidi?.sendMidi) {
       try {
@@ -862,7 +803,36 @@ export default function App() {
         // ignore
       }
     }
+    return b0;
   }, []);
+
+  const sendHarmonyCc11 = useCallback(
+    (outChRaw: number, pct: number, inChRaw?: number, updateMonitor = false) => {
+      const outCh = outChRaw & 0x0f;
+      const inCh = (inChRaw ?? settingsRef.current.midiChannel) & 0x0f;
+      const ccVal = pctToCc11(pct);
+      if (outCh === inCh || sameInstrumentRef.current) {
+        if (updateMonitor) {
+          const msg = `Volume slider -> vel ${Math.round(pct)}% (CH${inCh + 1} same channel)`;
+          lastMidiEventRef.current = msg;
+          uiDirtyRef.current.last = true;
+          scheduleUiFlush();
+        }
+        return;
+      }
+      const sentStatus = sendRawMidi([0xb0 | outCh, 11, ccVal]) ?? (0xb0 | outCh);
+      if (updateMonitor) {
+        const msg = `Volume slider -> CC11 CH${outCh + 1} value ${ccVal} (${formatHexByte(sentStatus)})`;
+        lastMidiEventRef.current = msg;
+        uiDirtyRef.current.last = true;
+        scheduleUiFlush();
+        if (editOpenRef.current) {
+          appendLog(msg, 'out');
+        }
+      }
+    },
+    [appendLog, scheduleUiFlush, sendRawMidi]
+  );
 
   // Smoothly update live harmony gain on held internal Web Audio synth notes
   useEffect(() => {
@@ -929,12 +899,13 @@ export default function App() {
         const stillUsedByHarmOnSameCh =
           Math.max(0, harmonyRefCountRef.current.get(`${origCh}:${midi}`) ?? 0) > 0;
         if (!stillUsedByHarmOnSameCh) {
-          sendRawMidi([0x80 + origCh, midi, 0]);
+          sendRawMidi([0x80 | origCh, midi, 0]);
         }
       }
 
       const stoppedHarmoniesSet = new Set<number>();
-      harmChannels.forEach((harmCh) => {
+      harmChannels.forEach((harmChRaw) => {
+        const harmCh = harmChRaw & 0x0f;
         harmonies.forEach((h) => {
           const refKey = `${harmCh}:${h}`;
           const rawCount = harmonyRefCountRef.current.get(refKey) ?? 0;
@@ -948,7 +919,7 @@ export default function App() {
               if (harmCh !== origCh) {
                 recentHarmEchoUntilRef.current.set(`${harmCh}:${h}`, Date.now() + 120);
               }
-              sendRawMidi([0x80 + harmCh, h, 0]);
+              sendRawMidi([0x80 | harmCh, h, 0]);
             }
             if (!isHarmonyNoteActiveAnywhere(h)) {
               stoppedHarmoniesSet.add(h);
@@ -992,7 +963,7 @@ export default function App() {
         if (entry) {
           releaseNoteVoices(entry.midi, entry.source, entry.origChannel);
         } else if (Number.isFinite(ch) && Number.isFinite(midi)) {
-          sendRawMidi([0x80 + ch, midi, 0]);
+          sendRawMidi([0x80 | (ch & 0x0f), midi, 0]);
         }
       });
 
@@ -1016,7 +987,7 @@ export default function App() {
           }
         });
         toStop.forEach(({ harmCh, h }) => {
-          sendRawMidi([0x80 + harmCh, h, 0]);
+          sendRawMidi([0x80 | (harmCh & 0x0f), h, 0]);
           synthNoteOff(h, true);
         });
         harmonyRefCountRef.current.clear();
@@ -1028,7 +999,7 @@ export default function App() {
           const ch = Number(chStr);
           const n = Number(noteStr);
           if (Number.isFinite(ch) && Number.isFinite(n)) {
-            sendRawMidi([0x80 + ch, n, 0]);
+            sendRawMidi([0x80 | (ch & 0x0f), n, 0]);
           }
         });
         screenPointerNotesRef.current.clear();
@@ -1107,25 +1078,11 @@ export default function App() {
 
       const rawHarmonies = Array.from(new Set(computeHarmony(midi, cfg)));
       const sendOrig = source === 'screen' || midiThruRef.current;
-      const targetHarmChannels: number[] = [];
-      if (cfg.harmonyPct > 0) {
-        if (sameInstrumentRef.current) {
-          if (outputChannelsRef.current[origCh]) {
-            targetHarmChannels.push(origCh);
-          }
-        } else {
-          for (let ch = 0; ch < 16; ch++) {
-            if (outputChannelsRef.current[ch]) {
-              targetHarmChannels.push(ch);
-            }
-          }
-        }
-      }
-      const shouldSendTerca = targetHarmChannels.length > 0;
-      const playedHarmonies = shouldSendTerca ? rawHarmonies : [];
-      const activeHarmChannels = playedHarmonies.length > 0 ? targetHarmChannels : [];
-      const clampedVel = Math.max(1, Math.min(127, velocity));
+      const outCh = (sameInstrumentRef.current ? origCh : cfg.harmonyChannel) & 0x0f;
       const lizgac = Math.max(0, Math.min(100, cfg.harmonyPct));
+      const playedHarmonies = lizgac > 0 ? rawHarmonies : [];
+      const activeHarmChannels = playedHarmonies.length > 0 ? [outCh] : [];
+      const clampedVel = Math.max(1, Math.min(127, velocity));
       const tercaVelocity = cfg.sameVel
         ? clampedVel
         : Math.max(1, Math.min(127, Math.round(clampedVel * Math.pow(lizgac / 100, 1.4))));
@@ -1144,39 +1101,40 @@ export default function App() {
       });
       lastPlayedRef.current = midi;
       lastHarmRef.current = playedHarmonies[0] ?? null;
-      lastMidiEventRef.current =
-        playedHarmonies.length > 0 && activeHarmChannels.length > 0
-          ? `IN CH${origCh + 1} note ${midi} -> OUT CH${activeHarmChannels
-              .map((c) => c + 1)
-              .join(',')} note ${playedHarmonies.join(',')}`
-          : `IN CH${origCh + 1} note ${midi} -> OUT —`;
-      uiDirtyRef.current.held = true;
-      uiDirtyRef.current.last = true;
 
       if (sendOrig) {
-        sendRawMidi([0x90 + origCh, midi, clampedVel]);
+        sendRawMidi([0x90 | origCh, midi, clampedVel]);
       }
 
       const synthHarmToStartSet = new Set<number>();
-      if (playedHarmonies.length > 0 && activeHarmChannels.length > 0) {
-        activeHarmChannels.forEach((harmCh) => {
-          playedHarmonies.forEach((h) => {
-            const refKey = `${harmCh}:${h}`;
-            const prevCount = Math.max(0, harmonyRefCountRef.current.get(refKey) ?? 0);
-            const wasActiveAnywhere = isHarmonyNoteActiveAnywhere(h);
-            harmonyRefCountRef.current.set(refKey, prevCount + 1);
-            harmonyOnAtRef.current.set(refKey, nowMs);
-            if (prevCount > 0) {
-              // Retriggering the same terca on the same channel: ALWAYS send Note OFF BEFORE Note ON
-              sendRawMidi([0x80 + harmCh, h, 0]);
-            }
-            sendRawMidi([0x90 + harmCh, h, tercaVelocity]);
-            if (!wasActiveAnywhere || !synthRef.current?.voices.has(`${h}:h`)) {
-              synthHarmToStartSet.add(h);
-            }
-          });
+      let sentHarmStatus: number | null = null;
+      if (playedHarmonies.length > 0) {
+        if (outCh !== origCh && !sameInstrumentRef.current) {
+          sendRawMidi([0xb0 | outCh, 11, pctToCc11(lizgac)]);
+        }
+        playedHarmonies.forEach((h) => {
+          const refKey = `${outCh}:${h}`;
+          const prevCount = Math.max(0, harmonyRefCountRef.current.get(refKey) ?? 0);
+          const wasActiveAnywhere = isHarmonyNoteActiveAnywhere(h);
+          harmonyRefCountRef.current.set(refKey, prevCount + 1);
+          harmonyOnAtRef.current.set(refKey, nowMs);
+          if (prevCount > 0) {
+            // Retriggering the same terca on the same channel: ALWAYS send Note OFF BEFORE Note ON
+            sendRawMidi([0x80 | outCh, h, 0]);
+          }
+          sentHarmStatus = sendRawMidi([0x90 | outCh, h, tercaVelocity]) ?? (0x90 | outCh);
+          if (!wasActiveAnywhere || !synthRef.current?.voices.has(`${h}:h`)) {
+            synthHarmToStartSet.add(h);
+          }
         });
       }
+
+      lastMidiEventRef.current =
+        playedHarmonies.length > 0 && sentHarmStatus !== null
+          ? `IN CH${origCh + 1} note ${midi} -> OUT CH${outCh + 1} harmony ${playedHarmonies.join(',')} (${formatHexByte(sentHarmStatus)})`
+          : `IN CH${origCh + 1} note ${midi} -> OUT —`;
+      uiDirtyRef.current.held = true;
+      uiDirtyRef.current.last = true;
 
       if (cfg.synthOn) {
         synthNoteOn(midi, clampedVel, false);
@@ -1197,9 +1155,9 @@ export default function App() {
           }`,
           'in'
         );
-        if (playedHarmonies.length > 0 && activeHarmChannels.length > 0) {
+        if (playedHarmonies.length > 0 && sentHarmStatus !== null) {
           appendLog(
-            `OUT CH${activeHarmChannels.map((c) => c + 1).join(',')}: ${playedHarmonies
+            `OUT CH${outCh + 1} (${formatHexByte(sentHarmStatus)}): ${playedHarmonies
               .map((h) => formatMidiNote(h))
               .join(', ')} • vel=${tercaVelocity} • ${elapsed} ms`,
             'out'
@@ -1239,11 +1197,10 @@ export default function App() {
       const savedHarmChannels = existingEntry?.harmChannels ? [...existingEntry.harmChannels] : [];
       const stoppedHarmonies = releaseNoteVoices(midi, source, ch, existingEntry?.gen);
       if (hadEntry) {
+        const offCh = savedHarmChannels[0];
         lastMidiEventRef.current =
-          savedHarmonies.length > 0 && savedHarmChannels.length > 0
-            ? `IN CH${ch + 1} note ${midi} OFF -> OUT CH${savedHarmChannels
-                .map((c) => c + 1)
-                .join(',')} note ${savedHarmonies.join(',')} OFF`
+          savedHarmonies.length > 0 && offCh !== undefined
+            ? `IN CH${ch + 1} note ${midi} OFF -> OUT CH${(offCh & 0x0f) + 1} harmony ${savedHarmonies.join(',')} OFF (${formatHexByte(0x80 | (offCh & 0x0f))})`
             : `IN CH${ch + 1} note ${midi} OFF -> OUT —`;
         uiDirtyRef.current.last = true;
         scheduleUiFlush();
@@ -1257,7 +1214,7 @@ export default function App() {
             const offCh = Number(chStr);
             const h = Number(noteStr);
             if (Number.isFinite(offCh) && Number.isFinite(h)) {
-              sendRawMidi([0x80 + offCh, h, 0]);
+              sendRawMidi([0x80 | (offCh & 0x0f), h, 0]);
               synthNoteOff(h, true);
             }
           });
@@ -1273,7 +1230,7 @@ export default function App() {
             const offCh = Number(chStr);
             const n = Number(noteStr);
             if (Number.isFinite(offCh) && Number.isFinite(n)) {
-              sendRawMidi([0x80 + offCh, n, 0]);
+              sendRawMidi([0x80 | (offCh & 0x0f), n, 0]);
             }
           });
         }
@@ -1287,7 +1244,7 @@ export default function App() {
         (source === 'screen' || midiThruRef.current) &&
         (harmonyRefCountRef.current.get(`${ch}:${midi}`) ?? 0) === 0
       ) {
-        sendRawMidi([0x80 + ch, midi, 0]);
+        sendRawMidi([0x80 | ch, midi, 0]);
       }
 
       if (editOpenRef.current) {
@@ -1313,16 +1270,17 @@ export default function App() {
       const vel = d2 & 0x7f;
 
       if (inCh === 9) return;
+      const selectedInCh = settingsRef.current.midiChannel & 0x0f;
       const isNoteOff = cmd === 0x80 || (cmd === 0x90 && vel === 0);
       const noteKey = `${inCh}:${note}`;
       const isTrackedOrig = activeNoteMapRef.current.has(noteKey);
 
-      // Listen only to checked input channels (except Note OFF for an already-tracked note)
-      if (!listenChannelsRef.current[inCh]) {
+      // Accept incoming MIDI ONLY from the selected IN channel (except Note OFF for an already-tracked note)
+      if (inCh !== selectedInCh) {
         if (!(isNoteOff && isTrackedOrig)) return;
       }
 
-      // Anti-loop: ignore echoed Note ON/OFF for an active or just-released terca note that we sent on this channel
+      // Anti-loop: ignore echoed Note ON/OFF for an active or just-released terca note on this channel
       const recentEchoUntil = recentHarmEchoUntilRef.current.get(noteKey) ?? 0;
       const isRecentEcho = recentEchoUntil > Date.now();
       if (recentEchoUntil > 0 && !isRecentEcho) {
@@ -1335,20 +1293,7 @@ export default function App() {
         if (cmd === 0x90 || cmd === 0x80) return;
       }
 
-      const getControllerDestChannels = (): number[] => {
-        const dest = new Set<number>();
-        if (sameInstrumentRef.current) {
-          if (outputChannelsRef.current[inCh]) dest.add(inCh);
-        } else {
-          for (let ch = 0; ch < 16; ch++) {
-            if (outputChannelsRef.current[ch]) dest.add(ch);
-          }
-        }
-        if (midiThruRef.current) {
-          dest.add(inCh);
-        }
-        return Array.from(dest);
-      };
+      const outCh = (sameInstrumentRef.current ? selectedInCh : settingsRef.current.harmonyChannel) & 0x0f;
 
       const isEchoedController = (): boolean => {
         const rec = recentCtrlEchoRef.current.get(`${inCh}:${cmd}:${note}`);
@@ -1363,13 +1308,16 @@ export default function App() {
 
       const forwardController = (ccStatusBase: number, d1Val: number, d2Val: number) => {
         const now = Date.now();
-        const dests = getControllerDestChannels();
-        dests.forEach((outCh) => {
-          recentCtrlEchoRef.current.set(`${outCh}:${ccStatusBase}:${d1Val}`, {
+        const dest = new Set<number>([outCh]);
+        if (midiThruRef.current) {
+          dest.add(inCh);
+        }
+        dest.forEach((ch) => {
+          recentCtrlEchoRef.current.set(`${ch}:${ccStatusBase}:${d1Val}`, {
             val: d2Val,
             at: now,
           });
-          sendRawMidi([ccStatusBase + outCh, d1Val, d2Val]);
+          sendRawMidi([ccStatusBase | (ch & 0x0f), d1Val, d2Val]);
         });
       };
 
@@ -1513,7 +1461,7 @@ export default function App() {
             const ch = Number(chStr);
             const note = Number(noteStr);
             if (Number.isFinite(ch) && Number.isFinite(note)) {
-              sendRawMidi([0x80 + (ch & 0x0f), note & 0x7f, 0]);
+              sendRawMidi([0x80 | (ch & 0x0f), note & 0x7f, 0]);
               synthNoteOff(note, true);
             }
           });
@@ -1574,7 +1522,7 @@ export default function App() {
             harmonyRefCountRef.current.delete(refKey);
             harmonyOnAtRef.current.delete(refKey);
             if (Number.isFinite(harmCh) && Number.isFinite(h)) {
-              sendRawMidi([0x80 + (harmCh & 0x0f), h & 0x7f, 0]);
+              sendRawMidi([0x80 | (harmCh & 0x0f), h & 0x7f, 0]);
               if (!isHarmonyNoteActiveAnywhere(h)) {
                 synthNoteOff(h, true);
               }
@@ -1611,7 +1559,7 @@ export default function App() {
         expiredHarmonies.forEach(({ refKey, harmCh, h }) => {
           harmonyOnAtRef.current.delete(refKey);
           harmonyRefCountRef.current.delete(refKey);
-          sendRawMidi([0x80 + (harmCh & 0x0f), h & 0x7f, 0]);
+          sendRawMidi([0x80 | (harmCh & 0x0f), h & 0x7f, 0]);
           if (!isHarmonyNoteActiveAnywhere(h)) {
             synthNoteOff(h, true);
           }
@@ -1932,8 +1880,6 @@ export default function App() {
     setKeyName(cfg.key);
     setScaleId(cfg.scale);
     setIntervalId(cfg.interval);
-    setHarmonyChannel(cfg.harmonyChannel);
-    setMidiChannel(cfg.midiChannel ?? 0);
     setTranspose(cfg.transpose ?? 0);
     setOctaveShift(cfg.octaveShift ?? 0);
     setHarmonyPct(cfg.harmonyPct ?? 65);
@@ -2022,7 +1968,7 @@ export default function App() {
         const key = `${ch & 0x0f}:${note & 0x7f}`;
         if (sentOff.has(key)) return;
         sentOff.add(key);
-        sendRawMidi([128 + (ch & 0x0f), note & 0x7f, 0]);
+        sendRawMidi([0x80 | (ch & 0x0f), note & 0x7f, 0]);
       };
 
       activeNoteMapRef.current.forEach((entry) => {
@@ -2050,13 +1996,12 @@ export default function App() {
         }
       });
 
-      sustainDownByChRef.current.forEach((ch) => {
-        sendRawMidi([0xb0 + (ch & 0x0f), 64, 0]);
-      });
-      // Always send CC 123 (All Notes Off) and CC 120 (All Sound Off) on ALL channels 1–16
+      // Send CC 64 Sustain=0, CC 120 All Sound Off=0, CC 121 Reset All Controllers=0, CC 123 All Notes Off=0 on ALL 16 channels
       for (let ch = 0; ch < 16; ch++) {
-        sendRawMidi([0xb0 + ch, 123, 0]);
-        sendRawMidi([0xb0 + ch, 120, 0]);
+        sendRawMidi([0xb0 | ch, 64, 0]);
+        sendRawMidi([0xb0 | ch, 120, 0]);
+        sendRawMidi([0xb0 | ch, 121, 0]);
+        sendRawMidi([0xb0 | ch, 123, 0]);
       }
       sustainDownByChRef.current.clear();
       sustainedNotesRef.current.clear();
@@ -2110,11 +2055,6 @@ export default function App() {
       settingsRef.current.midiChannel & 0x0f,
       settingsRef.current.harmonyChannel & 0x0f,
     ]);
-    for (let ch = 0; ch < 16; ch++) {
-      if (outputChannelsRef.current[ch] || listenChannelsRef.current[ch]) {
-        channels.add(ch);
-      }
-    }
     usedChannelsRef.current.forEach((ch) => channels.add(ch & 0x0f));
     const channelList = Array.from(channels);
 
@@ -2137,16 +2077,24 @@ export default function App() {
       }
     };
 
+    const panicInCh = settingsRef.current.midiChannel & 0x0f;
+    const panicOutCh = (sameInstrumentRef.current ? panicInCh : settingsRef.current.harmonyChannel) & 0x0f;
+    const panicOutCc11 = pctToCc11(settingsRef.current.harmonyPct);
+
     if (webOutputs.length > 0) {
-      [1, 2, 3].forEach((ch) => {
-        sendToAllWebOutputs([0xb0 + (ch - 1), 11, 127]);
-        sendToAllWebOutputs([0xb0 + (ch - 1), 7, 127]);
+      [0, 1, 2].forEach((ch) => {
+        sendToAllWebOutputs([0xb0 | ch, 11, 127]);
+        sendToAllWebOutputs([0xb0 | ch, 7, 127]);
       });
       for (let ch = 0; ch < 16; ch++) {
         sendToAllWebOutputs([0xb0 | ch, 64, 0]);
         sendToAllWebOutputs([0xb0 | ch, 120, 0]);
+        sendToAllWebOutputs([0xb0 | ch, 121, 0]);
         sendToAllWebOutputs([0xb0 | ch, 123, 0]);
         sendToAllWebOutputs([0xe0 | ch, 0, 64]);
+      }
+      if (panicOutCh !== panicInCh) {
+        sendToAllWebOutputs([0xb0 | panicOutCh, 11, panicOutCc11]);
       }
       // Paced Note OFF sweep on active channels so synths ignoring CC 120/123 stop cleanly
       let note = 0;
@@ -2165,9 +2113,9 @@ export default function App() {
       };
       runSweep();
     } else if (window.AndroidMidi) {
-      [1, 2, 3].forEach((ch) => {
-        sendRawMidi([0xb0 + (ch - 1), 11, 127]);
-        sendRawMidi([0xb0 + (ch - 1), 7, 127]);
+      [0, 1, 2].forEach((ch) => {
+        sendRawMidi([0xb0 | ch, 11, 127]);
+        sendRawMidi([0xb0 | ch, 7, 127]);
       });
       if (window.AndroidMidi.sendPanic) {
         try {
@@ -2179,9 +2127,13 @@ export default function App() {
         for (let ch = 0; ch < 16; ch++) {
           sendRawMidi([0xb0 | ch, 64, 0]);
           sendRawMidi([0xb0 | ch, 120, 0]);
+          sendRawMidi([0xb0 | ch, 121, 0]);
           sendRawMidi([0xb0 | ch, 123, 0]);
           sendRawMidi([0xe0 | ch, 0, 64]);
         }
+      }
+      if (panicOutCh !== panicInCh) {
+        sendRawMidi([0xb0 | panicOutCh, 11, panicOutCc11]);
       }
       // Also run a lightweight paced Note OFF sweep on active channels for older APKs / stubborn synths
       let note = 0;
@@ -2207,9 +2159,13 @@ export default function App() {
 
     setPanicFlash(true);
     if (panicFlashTimerRef.current) clearTimeout(panicFlashTimerRef.current);
-    panicFlashTimerRef.current = setTimeout(() => setPanicFlash(false), 600);
-    appendLog('PANIC — All Sound/Notes Off', 'sys');
-  }, [appendLog, releaseAllActiveNotes, sendRawMidi]);
+    panicFlashTimerRef.current = setTimeout(() => setPanicFlash(false), 1000);
+    const panicMsg = 'PANIC -> All Notes Off sent on CH1-16';
+    lastMidiEventRef.current = panicMsg;
+    uiDirtyRef.current.last = true;
+    scheduleUiFlush();
+    appendLog(panicMsg, 'sys');
+  }, [appendLog, releaseAllActiveNotes, scheduleUiFlush, sendRawMidi]);
 
   useEffect(() => {
     return () => {
@@ -2247,13 +2203,17 @@ export default function App() {
     };
   }, [handleNoteOff, releaseAllActiveNotes]);
 
-  // Clear active note tracking when MIDI output changes or disconnects; restore CC 11 = 127 and CC 7 = 127 on CH1-CH3 on connect
+  // Clear active note tracking when MIDI output changes or disconnects; restore CC11/CC7=127 on IN and sync slider CC11 on OUT
   useEffect(() => {
     if (selectedOutputId) {
-      [1, 2, 3].forEach((ch) => {
-        sendRawMidi([0xb0 + (ch - 1), 11, 127]);
-        sendRawMidi([0xb0 + (ch - 1), 7, 127]);
-      });
+      const inCh = settingsRef.current.midiChannel & 0x0f;
+      const outCh = (sameInstrumentRef.current ? inCh : settingsRef.current.harmonyChannel) & 0x0f;
+      sendRawMidi([0xb0 | inCh, 11, 127]);
+      sendRawMidi([0xb0 | inCh, 7, 127]);
+      if (outCh !== inCh) {
+        sendRawMidi([0xb0 | outCh, 7, 127]);
+        sendHarmonyCc11(outCh, settingsRef.current.harmonyPct, inCh, false);
+      }
     }
     if (
       activeNoteMapRef.current.size > 0 ||
@@ -2263,7 +2223,14 @@ export default function App() {
     ) {
       releaseAllActiveNotes();
     }
-  }, [selectedOutputId, releaseAllActiveNotes, sendRawMidi]);
+  }, [selectedOutputId, releaseAllActiveNotes, sendHarmonyCc11, sendRawMidi]);
+
+  // Send slider CC11 whenever OUT channel or ISTA BOJA ZA TERCA changes
+  useEffect(() => {
+    if (selectedOutputId) {
+      sendHarmonyCc11(effectiveHarmonyChannel, settingsRef.current.harmonyPct, midiChannel, false);
+    }
+  }, [effectiveHarmonyChannel, sameInstrument, midiChannel, selectedOutputId, sendHarmonyCc11]);
 
   // Release held notes when MIDI routing/channel/preset/scale/correction/mono switches to avoid stuck tones
   useEffect(() => {
@@ -2280,8 +2247,6 @@ export default function App() {
     sameInstrument,
     harmonyOn,
     midiThru,
-    listenChannels,
-    outputChannels,
     scaleId,
     effectiveScaleId,
     keyName,
@@ -3242,10 +3207,8 @@ export default function App() {
       style={{
         boxSizing: 'border-box',
         paddingTop: 'var(--safe-area-inset-top)',
-        minHeight: '100dvh',
-        background: '#131417',
       }}
-      className="overflow-x-clip flex flex-col"
+      className="perf-shell"
     >
       {!licensedCode && demoActive && (
         <div className="bg-harmony/20 border-b border-harmony/40 px-3 py-1.5 text-center text-[13px] font-black text-harmony-soft flex items-center justify-center gap-2 shrink-0">
@@ -3270,8 +3233,8 @@ export default function App() {
       )}
 
       {/* Compact Main Performance Surface (matches reference layout) */}
-      <div className="flex-1 flex flex-col justify-center w-full">
-        <main className="w-full max-w-[950px] mx-auto p-[12px] flex flex-col gap-[10px]">
+      <div className="perf-center-wrap">
+        <main className="perf-main">
           {/* Top Bar: Logo, COCESKI-TERCA-MIDI, MK / SRB / EN, Help */}
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-3">
@@ -3335,23 +3298,23 @@ export default function App() {
           )}
 
           {/* Row 1: Panic / Strana {page} / Podesuvanje */}
-          <div className="grid grid-cols-[1fr_1.3fr_1fr] gap-2 sm:gap-3">
+          <div className="grid grid-cols-[1fr_1.15fr_1.1fr] sm:grid-cols-[1fr_1.3fr_1fr] gap-2 sm:gap-3">
             <button
               type="button"
               onClick={handlePanic}
-              className={`rounded-2xl font-black text-[16px] sm:text-[18px] py-3.5 sm:py-4 tracking-wide shadow-lg active:scale-[0.98] transition ${
+              className={`rounded-2xl font-black px-2 py-2.5 sm:py-4 tracking-wide shadow-lg active:scale-[0.98] transition leading-tight ${
                 panicFlash
-                  ? 'bg-warning text-on-light'
-                  : 'bg-destructive hover:bg-destructive-bright text-foreground'
+                  ? 'bg-[#ef233c] border border-[#ffb3b3] text-white shadow-[0_0_20px_rgba(239,35,60,0.8)] text-[11px] sm:text-[14px]'
+                  : 'bg-destructive hover:bg-destructive-bright text-foreground text-[14px] sm:text-[18px]'
               }`}
             >
-              {t.panic}
+              {panicFlash ? 'PANIC - site noti iskluceni' : t.panic}
             </button>
 
             <button
               type="button"
               onClick={cyclePage}
-              className="rounded-2xl bg-primary hover:bg-primary-bright text-foreground font-black text-[16px] sm:text-[18px] py-3.5 sm:py-4 active:scale-[0.98] transition"
+              className="rounded-2xl bg-primary hover:bg-primary-bright text-foreground font-black text-[14px] sm:text-[18px] px-2 py-2.5 sm:py-4 active:scale-[0.98] transition"
             >
               {t.page} {page}
             </button>
@@ -3363,14 +3326,14 @@ export default function App() {
                 setEditOpen(true);
               }}
               aria-label={t.settings}
-              className="rounded-2xl bg-secondary hover:bg-accent border border-light/15 text-foreground font-black text-[16px] sm:text-[18px] py-3.5 sm:py-4 inline-flex items-center justify-center gap-2 active:scale-[0.98] transition"
+              className="rounded-2xl bg-secondary hover:bg-accent border border-light/15 text-foreground font-black text-[13px] sm:text-[18px] px-2 py-2.5 sm:py-4 inline-flex items-center justify-center gap-1.5 sm:gap-2 active:scale-[0.98] transition"
             >
-              <Settings size={18} /> {t.settings}
+              <Settings size={16} className="shrink-0" /> <span className="truncate">{t.settings}</span>
             </button>
           </div>
 
           {/* Row 2: Scale / Preset Buttons */}
-          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-stretch gap-[10px]">
+          <div className="perf-presets">
             {allScales.length === 0 ? (
               <button
                 type="button"
@@ -3379,7 +3342,7 @@ export default function App() {
                   setEditOpen(true);
                   openNewScaleCreator();
                 }}
-                className="col-span-2 sm:flex-1 min-h-[52px] sm:min-h-[56px] rounded-[11px] hw-btn text-white/80 font-bold text-[14px] flex items-center justify-center gap-2 px-4 active:scale-[0.98] transition"
+                className="perf-preset-btn col-span-2 rounded-[11px] hw-btn text-white/80 font-bold flex items-center justify-center gap-2 px-4 active:scale-[0.98] transition"
               >
                 <Plus size={16} /> {t.createScale}
               </button>
@@ -3397,12 +3360,12 @@ export default function App() {
                       }
                     }}
                     aria-pressed={active}
-                    className={`relative sm:flex-1 min-w-0 sm:min-w-[110px] min-h-[52px] sm:min-h-[56px] rounded-[11px] px-3 font-bold text-[14px] sm:text-[15px] text-white flex items-center justify-center active:scale-[0.98] transition ${
+                    className={`perf-preset-btn relative rounded-[11px] px-3 font-bold text-white flex items-center justify-center active:scale-[0.98] transition ${
                       active ? 'hw-btn-active-blue' : 'hw-btn text-white/90'
                     }`}
                   >
                     <span
-                      className={`absolute top-2 right-2 w-1.5 h-1.5 rounded-full ${
+                      className={`absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full ${
                         active
                           ? 'bg-white shadow-[0_0_6px_rgba(255,255,255,0.95)]'
                           : 'bg-white/25'
@@ -3416,13 +3379,13 @@ export default function App() {
           </div>
 
           {/* Row 3: Tonalitet + Single-Octave Piano */}
-          <section className="mt-4 sm:mt-6 flex flex-col sm:flex-row sm:items-center gap-[10px] sm:gap-4">
-            <div className="shrink-0 sm:min-w-[114px] text-[15px] sm:text-[16px] font-semibold text-white/95">
+          <section className="perf-keyboard-row">
+            <div className="perf-tonality-label text-[15px] sm:text-[16px] font-semibold text-white/95">
               {t.tonality}: <span className="font-bold">{keyName}</span>
             </div>
 
-            <div className="flex-1 relative select-none h-[84px] sm:h-[104px]">
-              <div className="absolute inset-0 flex gap-[3px]">
+            <div className="perf-piano">
+              <div className="perf-white-keys-track">
                 {WHITE_KEYS.map((wk) => {
                   const active = keyName === wk;
                   return (
@@ -3432,7 +3395,7 @@ export default function App() {
                       onClick={() => setKeyName(wk)}
                       aria-label={`Tonalitet ${wk}`}
                       aria-pressed={active}
-                      className={`flex-1 rounded-b-[6px] rounded-t-[3px] border text-[14px] font-bold flex items-end justify-center pb-2 transition active:scale-[0.98] ${
+                      className={`perf-white-key rounded-b-[6px] rounded-t-[3px] border font-bold flex items-end justify-center pb-2 transition active:scale-[0.98] ${
                         active
                           ? 'bg-gradient-to-b from-[#6ca8ff] to-[#2e74e4] text-white border-[#8bc0ff]'
                           : 'bg-gradient-to-b from-[#f4f5f7] to-[#dadde3] text-[#17191c] border-black/40 hover:from-white hover:to-[#e7e9ee]'
@@ -3456,7 +3419,7 @@ export default function App() {
                       onClick={() => setKeyName(bk)}
                       aria-label={`Tonalitet ${bk}`}
                       aria-pressed={active}
-                      className={`pointer-events-auto absolute top-0 rounded-b-[5px] border text-[11px] sm:text-[12px] font-bold flex items-end justify-center pb-1.5 transition active:scale-[0.97] ${
+                      className={`pointer-events-auto absolute top-0 rounded-b-[5px] border text-[12px] font-bold flex items-end justify-center pb-1.5 transition active:scale-[0.97] ${
                         active
                           ? 'bg-gradient-to-b from-[#5596fa] to-[#235ec4] text-white border-[#93c5fd]'
                           : 'bg-gradient-to-b from-[#50545b] via-[#2b2e33] to-[#16171a] text-white border-[#0c0d0f] shadow-[0_3px_6px_rgba(0,0,0,0.65)]'
@@ -3477,8 +3440,8 @@ export default function App() {
           </section>
 
           {/* Row 4: Oktava terce & Jacina terce */}
-          <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-[10px]">
-            <div className="flex items-center gap-3">
+          <div className="perf-controls-row">
+            <div className="flex items-center justify-between sm:justify-start gap-3">
               <span className="text-[15px] font-medium text-white/90">{t.octaveShift}</span>
               <div className="flex items-center gap-2.5">
                 <button
@@ -3503,11 +3466,11 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex items-center gap-3 flex-1 min-w-[240px]">
+            <div className="perf-vol-wrap">
               <span className="text-[15px] font-medium text-white/90 whitespace-nowrap">
                 {t.harmonyVolume}
               </span>
-              <div className="relative flex-1 min-w-[110px] flex items-center h-8">
+              <div className="perf-slider-box relative flex-1 min-w-[110px] flex items-center h-8">
                 <div className="absolute inset-x-0 h-[5px] rounded-full bg-[#2c3037] overflow-hidden pointer-events-none">
                   <div
                     className="h-full bg-[#22c55e]"
@@ -3524,6 +3487,9 @@ export default function App() {
                     const nextPct = Math.max(0, Math.min(100, Number(e.target.value)));
                     settingsRef.current = { ...settingsRef.current, harmonyPct: nextPct };
                     setHarmonyPct(nextPct);
+                    const inCh = settingsRef.current.midiChannel & 0x0f;
+                    const outCh = (sameInstrumentRef.current ? inCh : settingsRef.current.harmonyChannel) & 0x0f;
+                    sendHarmonyCc11(outCh, nextPct, inCh, true);
                   }}
                   aria-label={t.harmonyVolume}
                   className="terca-green-slider relative z-10 w-full bg-transparent"
@@ -4195,22 +4161,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
-                    const nextSame = !sameInstrument;
-                    setSameInstrument(nextSame);
-                    const isDefault123 =
-                      outputChannels[0] &&
-                      outputChannels[1] &&
-                      outputChannels[2] &&
-                      outputChannels.slice(3).every((v) => !v);
-                    if (!nextSame && !hasEditedOutputChannelsRef.current && isDefault123) {
-                      setOutputChannels(
-                        Array.from({ length: 16 }, (_, i) => i === harmonyChannel)
-                      );
-                    } else if (nextSame && !outputChannels[midiChannel]) {
-                      setOutputChannels((prev) =>
-                        prev.map((v, i) => (i === midiChannel ? true : v))
-                      );
-                    }
+                    setSameInstrument((prev) => !prev);
                   }}
                   aria-pressed={sameInstrument}
                   className={`${sameInstrument ? 'mb-1.5' : 'mb-3'} w-full rounded-xl border px-4 py-3 text-left font-black text-[14px] flex items-center justify-between gap-2 transition ${
@@ -4244,9 +4195,6 @@ export default function App() {
                       onChange={(e) => {
                         const nextIn = Number(e.target.value);
                         setMidiChannel(nextIn);
-                        setListenChannels((prev) =>
-                          prev[nextIn] ? prev : prev.map((v, i) => (i === nextIn ? true : v))
-                        );
                       }}
                       className="mt-1 w-full rounded-lg bg-secondary border border-light/10 px-3 py-2 font-bold"
                     >
@@ -4268,9 +4216,8 @@ export default function App() {
                       disabled={sameInstrument}
                       onChange={(e) => {
                         const nextOut = Number(e.target.value);
-                        hasEditedOutputChannelsRef.current = true;
                         setHarmonyChannel(nextOut);
-                        setOutputChannels(Array.from({ length: 16 }, (_, i) => i === nextOut));
+                        sendHarmonyCc11(nextOut, harmonyPct, midiChannel, true);
                       }}
                       className="mt-1 w-full rounded-lg bg-secondary border border-light/10 px-3 py-2 font-bold disabled:opacity-60"
                     >
@@ -4281,107 +4228,6 @@ export default function App() {
                       ))}
                     </select>
                   </label>
-                </div>
-
-                {/* Slusaj kanali (vlez) 1-16 */}
-                <div className="mt-3 rounded-xl bg-card border border-light/10 p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                    <span className="text-[13px] font-black text-foreground">
-                      Slusaj kanali (vlez)
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setListenChannels(Array.from({ length: 16 }, (_, i) => i === 0))
-                        }
-                        className="rounded-lg bg-secondary hover:bg-accent border border-light/15 px-2.5 py-1 text-[11px] font-black"
-                      >
-                        Samo CH1
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setListenChannels(Array.from({ length: 16 }, (_, i) => i < 3))
-                        }
-                        className="rounded-lg bg-secondary hover:bg-accent border border-light/15 px-2.5 py-1 text-[11px] font-black"
-                      >
-                        CH1+CH2+CH3
-                      </button>
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5">
-                    {Array.from({ length: 16 }, (_, idx) => {
-                      const checked = listenChannels[idx];
-                      return (
-                        <label
-                          key={idx}
-                          className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[12px] font-black cursor-pointer select-none ${
-                            checked
-                              ? 'bg-primary text-foreground border-primary-bright'
-                              : 'bg-secondary text-foreground/60 border-light/10'
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() =>
-                              setListenChannels((prev) =>
-                                prev.map((v, i) => (i === idx ? !v : v))
-                              )
-                            }
-                            className="w-3.5 h-3.5 accent-primary"
-                          />
-                          {idx + 1}
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Prakjaj terca na kanali (izlez) 1-16 */}
-                <div className="mt-3 rounded-xl bg-card border border-light/10 p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                    <span className="text-[13px] font-black text-foreground">
-                      Prakjaj terca na kanali (izlez)
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5">
-                    {Array.from({ length: 16 }, (_, idx) => {
-                      const checked = outputChannels[idx];
-                      return (
-                        <label
-                          key={idx}
-                          className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[12px] font-black cursor-pointer select-none ${
-                            checked
-                              ? 'bg-harmony text-foreground border-light'
-                              : 'bg-secondary text-foreground/60 border-light/10'
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => {
-                              hasEditedOutputChannelsRef.current = true;
-                              setOutputChannels((prev) => {
-                                const next = prev.map((v, i) => (i === idx ? !v : v));
-                                const firstActive = next.findIndex(Boolean);
-                                if (firstActive >= 0 && !next[harmonyChannel]) {
-                                  setHarmonyChannel(firstActive);
-                                }
-                                if (sameInstrument && firstActive >= 0 && !next[midiChannel]) {
-                                  setSameInstrument(false);
-                                }
-                                return next;
-                              });
-                            }}
-                            className="w-3.5 h-3.5 accent-harmony"
-                          />
-                          {idx + 1}
-                        </label>
-                      );
-                    })}
-                  </div>
                 </div>
 
                 <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[14px] font-bold">
@@ -4434,9 +4280,14 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handlePanic}
-                  className="mt-4 w-full rounded-xl bg-destructive hover:bg-destructive-bright py-3 font-black flex items-center justify-center gap-2"
+                  className={`mt-4 w-full rounded-xl py-3 font-black flex items-center justify-center gap-2 transition ${
+                    panicFlash
+                      ? 'bg-[#ef233c] border border-[#ffb3b3] text-white shadow-[0_0_20px_rgba(239,35,60,0.8)]'
+                      : 'bg-destructive hover:bg-destructive-bright text-foreground'
+                  }`}
                 >
-                  <TriangleAlert size={16} /> {t.panicAllOff}
+                  <TriangleAlert size={16} />{' '}
+                  {panicFlash ? 'PANIC - site noti iskluceni' : t.panicAllOff}
                 </button>
               </section>
 
