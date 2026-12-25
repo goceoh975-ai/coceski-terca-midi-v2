@@ -3353,27 +3353,41 @@ export default function App() {
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-[11px] mono text-white/55 truncate flex-1 min-w-0">
+            <p className="text-[11px] mono text-white/55 truncate flex-1 min-w-[140px]">
               {lastMidiEvent || 'IN — -> OUT —'}
             </p>
-            <button
-              type="button"
-              onClick={() => {
-                setMidiThru((prev) => {
-                  const next = !prev;
-                  midiThruRef.current = next;
-                  return next;
-                });
-              }}
-              aria-pressed={midiThru}
-              className={`shrink-0 rounded-lg border px-2.5 py-1 text-[11px] font-black transition active:scale-95 ${
-                midiThru
-                  ? 'bg-[#eab308] text-black border-[#fde047]'
-                  : 'bg-[#1d1f24] text-[#9ca3af] border-white/15 hover:text-white/85'
-              }`}
-            >
-              MIDI Thru: {midiThru ? 'ON' : 'OFF'}
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setHarmonyOn((h) => !h)}
+                aria-pressed={harmonyOn}
+                className={`shrink-0 rounded-xl border px-3.5 py-2 text-[13px] font-black transition active:scale-95 ${
+                  harmonyOn
+                    ? 'bg-harmony/25 text-harmony-soft border-harmony/60 shadow-[0_0_10px_rgba(34,197,94,0.2)]'
+                    : 'bg-[#1d1f24] text-[#9ca3af] border-white/15 hover:text-white/85'
+                }`}
+              >
+                {harmonyOn ? t.harmonyOn : t.harmonyOff}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMidiThru((prev) => {
+                    const next = !prev;
+                    midiThruRef.current = next;
+                    return next;
+                  });
+                }}
+                aria-pressed={midiThru}
+                className={`shrink-0 rounded-xl border px-3 py-2 text-[12px] font-black transition active:scale-95 ${
+                  midiThru
+                    ? 'bg-[#eab308] text-black border-[#fde047]'
+                    : 'bg-[#1d1f24] text-[#9ca3af] border-white/15 hover:text-white/85'
+                }`}
+              >
+                MIDI Thru: {midiThru ? 'ON' : 'OFF'}
+              </button>
+            </div>
           </div>
         </main>
       </div>
@@ -3537,17 +3551,6 @@ export default function App() {
                   <div>
                     <p className="text-[13px] font-black text-harmony-soft flex items-center gap-2 flex-wrap">
                       <span>{tercaStatusText}</span>
-                      <button
-                        type="button"
-                        onClick={() => setHarmonyOn((h) => !h)}
-                        className={`rounded-md px-2 py-0.5 text-[11px] font-black border ${
-                          harmonyOn
-                            ? 'bg-harmony/20 text-harmony-soft border-harmony/45'
-                            : 'bg-secondary text-foreground/60 border-light/15'
-                        }`}
-                      >
-                        {harmonyOn ? t.harmonyOn : t.harmonyOff}
-                      </button>
                       {!effectiveSynthOn && (
                         <span className="rounded-md bg-secondary border border-light/10 px-2 py-0.5 text-[11px] font-bold text-foreground/75">
                           {t.webAudioOffBadge}
