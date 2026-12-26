@@ -118,6 +118,7 @@ interface AndroidMidiBridgeApi {
   selectInput?: (id: string) => void;
   selectOutput?: (id: string) => void;
   sendMidi?: (status: number, d1: number, d2: number) => void;
+  setOutputChannelsMask?: (mask: number) => void;
   sendPanic?: () => void;
 }
 
@@ -600,6 +601,17 @@ export default function App() {
 
   useEffect(() => {
     outputChannelsRef.current = outputChannels;
+    let mask = 0;
+    outputChannels.forEach((ch) => {
+      if (Number.isInteger(ch) && ch >= 1 && ch <= 16) {
+        mask |= 1 << (ch - 1);
+      }
+    });
+    try {
+      window.AndroidMidi?.setOutputChannelsMask?.(mask);
+    } catch {
+      // ignore
+    }
     try {
       localStorage.setItem(OUTPUT_CHANNELS_STORAGE_KEY, JSON.stringify(getSortedChannels(outputChannels)));
     } catch {
@@ -758,12 +770,24 @@ export default function App() {
   }, []);
 
   const sendRawMidi = useCallback((bytes: number[]): number | null => {
-    if (!bytes || bytes.length < 2) return null;
+    if (!bytes || bytes.length < 3) return null;
     const b0 = (bytes[0] ?? 0) & 0xff;
-    const b1 = (bytes[1] ?? 0) & 0x7f;
-    const b2 = (bytes[2] ?? 0) & 0x7f;
+    // Always drop SysEx, System Common, Clock, Start, Stop, Continue, Active Sensing, Reset
+    if (b0 >= 0xf0) return null;
     const cmd = b0 & 0xf0;
     const ch = b0 & 0x0f;
+    const ch1 = ch + 1;
+    // Allow sending ONLY to currently ticked OUT channels
+    if (!outputChannelsRef.current.has(ch1)) return null;
+    const b1 = (bytes[1] ?? 0) & 0x7f;
+    const b2 = (bytes[2] ?? 0) & 0x7f;
+    // Allow ONLY Note Off (0x80), Note On (0x90), CC11 Expression, CC64 Sustain, and Pitch Bend (0xE0)
+    const isAllowed =
+      cmd === 0x80 ||
+      cmd === 0x90 ||
+      cmd === 0xe0 ||
+      (cmd === 0xb0 && (b1 === 11 || b1 === 64));
+    if (!isAllowed) return null;
     if (cmd === 0x90 && b2 > 0) {
       sentNotesRef.current.add(`${ch}:${b1}`);
       usedChannelsRef.current.add(ch);
@@ -773,7 +797,7 @@ export default function App() {
     const out = activeMidiOutRef.current;
     if (out) {
       try {
-        out.send(bytes.length === 2 ? [b0, b1] : [b0, b1, b2]);
+        out.send([b0, b1, b2]);
       } catch {
         // ignore
       }
@@ -1295,11 +1319,7 @@ export default function App() {
 
       const forwardController = (ccStatusBase: number, d1Val: number, d2Val: number) => {
         const now = Date.now();
-        const dest = new Set<number>(outChannels);
-        if (midiThruRef.current) {
-          dest.add(channel);
-        }
-        dest.forEach((ch) => {
+        outChannels.forEach((ch) => {
           recentCtrlEchoRef.current.set(`${ch}:${ccStatusBase}:${d1Val}`, {
             val: d2Val,
             at: now,
@@ -1326,12 +1346,9 @@ export default function App() {
       } else if (cmd === 0xe0) {
         if (isEchoedController()) return;
         forwardController(0xe0, note, vel);
-      } else if (
-        cmd === 0xb0 &&
-        (note === 11 || note === 1 || note === 5 || note === 65 || note === 68)
-      ) {
+      } else if (cmd === 0xb0 && note === 11) {
         if (isEchoedController()) return;
-        forwardController(0xb0, note, vel);
+        forwardController(0xb0, 11, vel);
       }
     },
     [handleNoteOff, handleNoteOn, releaseHeldHarmoniesOnSustainUp, sendRawMidi]
@@ -1850,11 +1867,15 @@ export default function App() {
 
     const sentOff = new Set<string>();
     const sendOffOnceCh0 = (ch0: number, note: number) => {
+      const ch1 = (ch0 & 0x0f) + 1;
+      if (!outputChannelsRef.current.has(ch1)) return;
       const key = `${ch0 & 0x0f}:${note & 0x7f}`;
       if (sentOff.has(key)) return;
       sentOff.add(key);
       sendRawMidi([0x80 | (ch0 & 0x0f), note & 0x7f, 0]);
     };
+
+    const hadSustain = sustainDownByChRef.current.size > 0 || sustainedNotesRef.current.size > 0;
 
     activeNoteMapRef.current.forEach((entry) => {
       if (entry.source === 'screen' || entry.sentOrig) {
@@ -1881,12 +1902,11 @@ export default function App() {
       }
     });
 
-    // Send CC 64 Sustain=0, CC 120 All Sound Off=0, CC 121 Reset All Controllers=0, CC 123 All Notes Off=0 on ALL 16 channels
-    for (let ch0 = 0; ch0 < 16; ch0++) {
-      sendRawMidi([0xb0 | ch0, 64, 0]);
-      sendRawMidi([0xb0 | ch0, 120, 0]);
-      sendRawMidi([0xb0 | ch0, 121, 0]);
-      sendRawMidi([0xb0 | ch0, 123, 0]);
+    // Release sustain (CC64=0) ONLY on currently ticked OUT channels if sustain was active
+    if (hadSustain) {
+      getSortedChannels(outputChannelsRef.current).forEach((outCh) => {
+        sendRawMidi([0xb0 | ((outCh - 1) & 0x0f), 64, 0]);
+      });
     }
 
     sustainDownByChRef.current.clear();
@@ -1929,48 +1949,22 @@ export default function App() {
       panicSweepTimerRef.current = null;
     }
 
-    const channels0 = new Set<number>();
-    inputChannelsRef.current.forEach((ch) => channels0.add((ch - 1) & 0x0f));
-    outputChannelsRef.current.forEach((ch) => channels0.add((ch - 1) & 0x0f));
-    usedChannelsRef.current.forEach((ch0) => channels0.add(ch0 & 0x0f));
-    for (let ch0 = 0; ch0 < 16; ch0++) {
-      channels0.add(ch0);
-    }
-    const channelList0 = Array.from(channels0);
-
+    const outChannels = getSortedChannels(outputChannelsRef.current);
     releaseAllActiveNotes();
 
-    const webOutputs: MIDIOutput[] = [];
-    if (midiAccessRef.current) {
-      midiAccessRef.current.outputs.forEach((out) => webOutputs.push(out));
-    } else if (activeMidiOutRef.current) {
-      webOutputs.push(activeMidiOutRef.current);
-    }
-
-    const sendToAllWebOutputs = (bytes: number[]) => {
-      for (let i = 0; i < webOutputs.length; i++) {
-        try {
-          webOutputs[i].send(bytes);
-        } catch {
-          // ignore
-        }
-      }
-    };
-
-    if (webOutputs.length > 0) {
-      for (let ch0 = 0; ch0 < 16; ch0++) {
-        sendToAllWebOutputs([0xb0 | ch0, 64, 0]);
-        sendToAllWebOutputs([0xb0 | ch0, 120, 0]);
-        sendToAllWebOutputs([0xb0 | ch0, 121, 0]);
-        sendToAllWebOutputs([0xb0 | ch0, 123, 0]);
-        sendToAllWebOutputs([0xe0 | ch0, 0, 64]);
-      }
+    if (outChannels.length > 0) {
+      outChannels.forEach((outCh) => {
+        sendRawMidi([0xb0 | ((outCh - 1) & 0x0f), 64, 0]);
+      });
       let note = 0;
       const runSweep = () => {
         const end = Math.min(128, note + 16);
         for (; note < end; note++) {
-          for (let ci = 0; ci < channelList0.length; ci++) {
-            sendToAllWebOutputs([0x80 | channelList0[ci], note, 0]);
+          for (let ci = 0; ci < outChannels.length; ci++) {
+            const outCh = outChannels[ci];
+            if (outputChannelsRef.current.has(outCh)) {
+              sendRawMidi([0x80 | ((outCh - 1) & 0x0f), note, 0]);
+            }
           }
         }
         if (note < 128) {
@@ -1980,28 +1974,15 @@ export default function App() {
         }
       };
       runSweep();
-    } else if (window.AndroidMidi) {
-      if (window.AndroidMidi.sendPanic) {
-        try {
-          window.AndroidMidi.sendPanic();
-        } catch {
-          // ignore
-        }
-      } else {
-        for (let ch0 = 0; ch0 < 16; ch0++) {
-          sendRawMidi([0xb0 | ch0, 64, 0]);
-          sendRawMidi([0xb0 | ch0, 120, 0]);
-          sendRawMidi([0xb0 | ch0, 121, 0]);
-          sendRawMidi([0xb0 | ch0, 123, 0]);
-          sendRawMidi([0xe0 | ch0, 0, 64]);
-        }
-      }
     }
 
     setPanicFlash(true);
     if (panicFlashTimerRef.current) clearTimeout(panicFlashTimerRef.current);
     panicFlashTimerRef.current = setTimeout(() => setPanicFlash(false), 1000);
-    const panicMsg = 'PANIC -> All Notes Off CH1-16';
+    const panicMsg =
+      outChannels.length > 0
+        ? `PANIC -> Note Off OUT CH${outChannels.join(',')}`
+        : 'PANIC -> OUT none';
     lastMidiEventRef.current = panicMsg;
     setLastMidiEvent(panicMsg);
   }, [releaseAllActiveNotes, sendRawMidi]);
@@ -2042,47 +2023,6 @@ export default function App() {
     };
   }, [handleNoteOff, releaseAllActiveNotes]);
 
-  // Sync CC11 ONLY on outputChannels when MIDI output or outputChannels change
-  useEffect(() => {
-    if (selectedOutputId) {
-      sendHarmonyCc11(getSortedChannels(outputChannels), settingsRef.current.harmonyPct, false);
-    }
-    if (
-      activeNoteMapRef.current.size > 0 ||
-      harmonyRefCountRef.current.size > 0 ||
-      sentNotesRef.current.size > 0 ||
-      sustainedNotesRef.current.size > 0
-    ) {
-      releaseAllActiveNotes();
-    }
-  }, [selectedOutputId, outputChannels, releaseAllActiveNotes, sendHarmonyCc11]);
-
-  // Release held notes when routing/channel/preset/scale/mono switches to avoid stuck tones
-  useEffect(() => {
-    if (
-      activeNoteMapRef.current.size > 0 ||
-      harmonyRefCountRef.current.size > 0 ||
-      sustainedNotesRef.current.size > 0
-    ) {
-      releaseAllActiveNotes();
-    }
-  }, [
-    inputChannels,
-    outputChannels,
-    harmonyOn,
-    midiThru,
-    scaleId,
-    effectiveScaleId,
-    keyName,
-    intervalId,
-    transpose,
-    octaveShift,
-    maxNotes,
-    notePriority,
-    newScaleIntervals,
-    releaseAllActiveNotes,
-  ]);
-
   const toggleInputChannel = useCallback((ch: number) => {
     setInputChannels((prev) => {
       const next = new Set(prev);
@@ -2096,23 +2036,101 @@ export default function App() {
     });
   }, []);
 
+  const resetOutChannelOnDeactivate = useCallback(
+    (ch: number) => {
+      if (!outputChannelsRef.current.has(ch)) return;
+      const ch0 = (ch - 1) & 0x0f;
+      const offNotes = new Set<number>();
+
+      activeNoteMapRef.current.forEach((entry) => {
+        if (entry.harmChannels.includes(ch)) {
+          entry.harmonies.forEach((h) => offNotes.add(h & 0x7f));
+          entry.harmChannels = entry.harmChannels.filter((c) => c !== ch);
+        }
+      });
+      harmonyRefCountRef.current.forEach((_, refKey) => {
+        const [chStr, noteStr] = refKey.split(':');
+        if (Number(chStr) === ch) {
+          const n = Number(noteStr);
+          if (Number.isFinite(n)) offNotes.add(n & 0x7f);
+          harmonyRefCountRef.current.delete(refKey);
+        }
+      });
+      harmonyOnAtRef.current.forEach((_, refKey) => {
+        const [chStr, noteStr] = refKey.split(':');
+        if (Number(chStr) === ch) {
+          const n = Number(noteStr);
+          if (Number.isFinite(n)) offNotes.add(n & 0x7f);
+          harmonyOnAtRef.current.delete(refKey);
+        }
+      });
+      sentNotesRef.current.forEach((key) => {
+        const [chStr, noteStr] = key.split(':');
+        if (Number(chStr) === ch0) {
+          const n = Number(noteStr);
+          if (Number.isFinite(n)) offNotes.add(n & 0x7f);
+        }
+      });
+
+      offNotes.forEach((n) => {
+        sendRawMidi([0x80 | ch0, n, 0]);
+      });
+      // Reset CC11 Expression to 127 ONLY on this previously ticked OUT channel
+      sendRawMidi([0xb0 | ch0, 11, 127]);
+    },
+    [sendRawMidi]
+  );
+
   const toggleOutputChannel = useCallback(
     (ch: number) => {
-      setOutputChannels((prev) => {
-        const next = new Set(prev);
-        if (next.has(ch)) {
-          next.delete(ch);
-        } else {
-          next.add(ch);
+      const prev = outputChannelsRef.current;
+      const next = new Set(prev);
+      if (prev.has(ch)) {
+        // Send Note Off + CC11=127 reset ONLY on this channel before removing it from allowed OUT channels
+        resetOutChannelOnDeactivate(ch);
+        next.delete(ch);
+      } else {
+        next.add(ch);
+      }
+      outputChannelsRef.current = next;
+      let mask = 0;
+      next.forEach((c) => {
+        if (Number.isInteger(c) && c >= 1 && c <= 16) {
+          mask |= 1 << (c - 1);
         }
-        outputChannelsRef.current = next;
-        const sorted = getSortedChannels(next);
-        sendHarmonyCc11(sorted, settingsRef.current.harmonyPct, true);
-        return next;
       });
+      try {
+        window.AndroidMidi?.setOutputChannelsMask?.(mask);
+      } catch {
+        // ignore
+      }
+      setOutputChannels(next);
     },
-    [sendHarmonyCc11]
+    [resetOutChannelOnDeactivate]
   );
+
+  const handleToggleHarmony = useCallback(() => {
+    if (harmonyOn) {
+      const outChannels = getSortedChannels(outputChannelsRef.current);
+      outChannels.forEach((outCh) => resetOutChannelOnDeactivate(outCh));
+      sustainedNotesRef.current.clear();
+      setActiveHarmonies([]);
+      lastHarmRef.current = null;
+      setLastHarm(null);
+      const s = synthRef.current;
+      if (s) {
+        s.voices.forEach((v, k) => {
+          if (v.isHarm) {
+            stopAndDisconnectVoice(v);
+            s.voices.delete(k);
+          }
+        });
+      }
+      setHarmonyOn(false);
+    } else {
+      setHarmonyOn(true);
+    }
+  }, [harmonyOn, resetOutChannelOnDeactivate]);
 
   const openNewScaleCreator = () => {
     if (scaleCreatorOpen && !editingScaleRecordId) {
@@ -3359,7 +3377,7 @@ export default function App() {
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => setHarmonyOn((h) => !h)}
+                onClick={handleToggleHarmony}
                 aria-pressed={harmonyOn}
                 className={`shrink-0 rounded-xl border px-3.5 py-2 text-[13px] font-black transition active:scale-95 ${
                   harmonyOn

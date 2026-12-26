@@ -53,6 +53,7 @@ public class MainActivity extends AppCompatActivity {
     private volatile int selectedInputId = -1;
     private volatile int selectedOutputId = -1;
     private volatile int activeOutChannelsMask = 0;
+    private volatile int allowedOutChannelsMask = (1 << 2);
     private volatile boolean activityDestroyed = false;
     private final ConcurrentLinkedQueue<int[]> incomingMidiQueue = new ConcurrentLinkedQueue<>();
     private final AtomicInteger incomingQueueSize = new AtomicInteger(0);
@@ -566,25 +567,31 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public void setOutputChannelsMask(int mask) {
+            allowedOutChannelsMask = mask & 0xFFFF;
+        }
+
+        @JavascriptInterface
         public void sendMidi(int status, int d1, int d2) {
+            int s = status & 0xFF;
+            if (s >= 0xF0) return;
+            int cmd = s & 0xF0;
+            int ch = s & 0x0F;
+            if (cmd != 0x80 && cmd != 0x90 && cmd != 0xB0 && cmd != 0xE0) return;
+            if ((allowedOutChannelsMask & (1 << ch)) == 0) return;
+            int d1Clean = d1 & 0x7F;
+            int d2Clean = d2 & 0x7F;
+            if (cmd == 0xB0 && d1Clean != 11 && d1Clean != 64) return;
             synchronized (midiOutLock) {
                 if (activeInputPort == null) return;
                 try {
-                    int s = status & 0xFF;
-                    int cmd = s & 0xF0;
-                    if (cmd == 0x90 && (d2 & 0x7F) > 0) {
-                        activeOutChannelsMask |= (1 << (s & 0x0F));
+                    if (cmd == 0x90 && d2Clean > 0) {
+                        activeOutChannelsMask |= (1 << ch);
                     }
-                    if (cmd == 0xC0 || cmd == 0xD0) {
-                        txBuf2[0] = (byte) s;
-                        txBuf2[1] = (byte) (d1 & 0x7F);
-                        activeInputPort.send(txBuf2, 0, 2);
-                    } else {
-                        txBuf3[0] = (byte) s;
-                        txBuf3[1] = (byte) (d1 & 0x7F);
-                        txBuf3[2] = (byte) (d2 & 0x7F);
-                        activeInputPort.send(txBuf3, 0, 3);
-                    }
+                    txBuf3[0] = (byte) s;
+                    txBuf3[1] = (byte) d1Clean;
+                    txBuf3[2] = (byte) d2Clean;
+                    activeInputPort.send(txBuf3, 0, 3);
                 } catch (Throwable ignored) {
                 }
             }
@@ -592,6 +599,8 @@ public class MainActivity extends AppCompatActivity {
 
         private void sendPanicNoteOffChunk(int mask, int startNote) {
             if (activityDestroyed || startNote >= 128) return;
+            int effectiveMask = mask & allowedOutChannelsMask;
+            if (effectiveMask == 0) return;
             synchronized (midiOutLock) {
                 if (activeInputPort == null) return;
                 int endNote = Math.min(128, startNote + 16);
@@ -600,7 +609,7 @@ public class MainActivity extends AppCompatActivity {
                     for (int n = startNote; n < endNote; n++) {
                         txBuf3[1] = (byte) n;
                         for (int ch = 0; ch < 16; ch++) {
-                            if ((mask & (1 << ch)) != 0) {
+                            if ((effectiveMask & (1 << ch)) != 0) {
                                 txBuf3[0] = (byte) (0x80 | ch);
                                 activeInputPort.send(txBuf3, 0, 3);
                             }
@@ -612,36 +621,24 @@ public class MainActivity extends AppCompatActivity {
             }
             if (startNote + 16 < 128) {
                 final int nextNote = startNote + 16;
-                mainHandler.postDelayed(() -> sendPanicNoteOffChunk(mask, nextNote), 2);
+                mainHandler.postDelayed(() -> sendPanicNoteOffChunk(effectiveMask, nextNote), 2);
             }
         }
 
         @JavascriptInterface
         public void sendPanic() {
-            final int mask = activeOutChannelsMask | 0xFFFF;
+            final int mask = allowedOutChannelsMask & 0xFFFF;
+            if (mask == 0) return;
             synchronized (midiOutLock) {
                 if (activeInputPort == null) return;
                 try {
+                    txBuf3[1] = 64; // Sustain Off (allowed CC64)
+                    txBuf3[2] = 0;
                     for (int ch = 0; ch < 16; ch++) {
-                        txBuf3[0] = (byte) (0xB0 | ch);
-                        txBuf3[2] = 0;
-
-                        txBuf3[1] = 64; // Sustain Off
-                        activeInputPort.send(txBuf3, 0, 3);
-
-                        txBuf3[1] = 120; // All Sound Off
-                        activeInputPort.send(txBuf3, 0, 3);
-
-                        txBuf3[1] = 121; // Reset All Controllers
-                        activeInputPort.send(txBuf3, 0, 3);
-
-                        txBuf3[1] = 123; // All Notes Off
-                        activeInputPort.send(txBuf3, 0, 3);
-
-                        txBuf3[0] = (byte) (0xE0 | ch); // Pitch Bend Center
-                        txBuf3[1] = 0;
-                        txBuf3[2] = 64;
-                        activeInputPort.send(txBuf3, 0, 3);
+                        if ((mask & (1 << ch)) != 0) {
+                            txBuf3[0] = (byte) (0xB0 | ch);
+                            activeInputPort.send(txBuf3, 0, 3);
+                        }
                     }
                 } catch (Throwable ignored) {
                 }
